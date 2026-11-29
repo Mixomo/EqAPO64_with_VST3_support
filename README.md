@@ -187,7 +187,7 @@ The script performs the complete packaging flow:
 - Builds Qt-based applications such as Configuration Editor and Device Selector.
 - Deploys the required Qt runtime files with `windeployqt`.
 - Stages runtime files under `Setup/lib64`.
-- Creates `EqualizerAPO-x64-1.4.2-with-VST3-support-V3.0.5.exe` under `output/installer/`.
+- Creates `EqualizerAPO-x64-1.4.2-with-VST3-support-V3.0.6.exe` under `output/installer/`.
 
 Build logs are saved under `output/build/`.
 
@@ -233,6 +233,13 @@ Audio and requires elevation. It does not run from the normal smoke launcher.
 
 See [SmokeTests/README.md](SmokeTests/README.md) for each test's purpose,
 expected result and the optional diagnostic tools.
+
+## Changelog | 3.0.6 (29/11/2026)
+
+- Fixed VSTs missing from recordings when an app opens two audio streams on the same device (#11). Windows Voice Recorder, for example, runs a live preview stream and a recording stream at the same time. Both streams loaded the same VST module, but the second one took over the module's controls, so one of them was left without the plug-in: the preview showed the effect while the saved file only had the in-process filters (such as Preamp). Now the first stream owns the module's controls and plug-in window, and every other stream runs its own copy of the plug-in with the saved settings. This also applies to several Voicemeeter buses or devices that share the same configuration.
+- Note: changes made in the plug-in window apply right away to the stream that owns it. Other streams pick them up when the configuration is saved or reloaded.
+- Fixed a plug-in window opening by itself when a second stream starts on the same device, for example when a recording starts in Windows Voice Recorder or when Windows Sound settings is opened, and closing again when that stream ends. The extra copy of the plug-in for the second stream now stays hidden; the plug-in window opens only from the Configuration Editor, as before.
+- [for developers - compilation] Adds a smoke test with two audio engines sharing one VST module (`EqApoSharedHostStreams`) to the Transport suite. It checks that both streams are processed and that no plug-in window opens without being requested.
 
 ## Changelog | 3.0.5 (22/11/2026)
 

@@ -60,6 +60,9 @@ public:
 	bool isAnalysisMode() const {return analysisMode;}
     bool hasPendingConfiguration() const noexcept {return nextConfig.load(std::memory_order_acquire)!=nullptr;}
     // Configuration loader only; the stream scope outlives current/next graphs.
+    // Identifies this audio stream (one APO instance or Voicemeeter bus) to the
+    // VST control endpoints: process id in the high 32 bits, random low bits.
+    std::uint64_t getControlStream() const noexcept {return controlStream;}
     std::wstring getBrokerInstanceId(const std::wstring& module,const std::wstring& parameters) {
         auto signature=parameters+L"\n"+std::to_wstring(sampleRate)+L":"+std::to_wstring(maxFrameCount);
         for(const auto& channel:currentChannelNames)signature+=L":"+std::to_wstring(channel.size())+L":"+channel;
@@ -88,6 +91,13 @@ public:
 
 private:
     EqApoBroker::StreamScope brokerStreamScope;
+    std::uint64_t controlStream=makeControlStream();
+    static std::uint64_t makeControlStream() noexcept {
+        GUID value{};std::uint32_t low=0;
+        if(SUCCEEDED(CoCreateGuid(&value)))low=value.Data1;
+        if(!low)low=static_cast<std::uint32_t>(GetTickCount64())|1u;
+        return (std::uint64_t(GetCurrentProcessId())<<32)|low;
+    }
     bool independentBrokerGenerations=true;
 	void addFilters(std::vector<IFilter*> filters);
 	void cleanupConfigurations();

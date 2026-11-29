@@ -223,7 +223,10 @@ public:
             if(command==2){channel->desiredVisibility.store(2);if(window){ShowWindow(window,SW_HIDE);channel->status.store(3);publishState(true);}}
             if(command==1 && window){channel->desiredVisibility.store(1);OutProcShowGuiForeground(window);channel->status.store(2);}
 			if(command==4)publishState(true);
-        } else if(!journal || detached)return;
+        // Without a control channel (an audio stream that does not own the
+        // module's panel) a view opens only for the engineering journal.
+        // An unopened ofstream is not "failed", so test is_open().
+        } else if(!journal.is_open() || detached)return;
         const auto elapsed=GetTickCount64()-started;
         if(channel && command==1 && !window && channel->inheritedVisibility.load()) {
             refreshInheritedVisibility();

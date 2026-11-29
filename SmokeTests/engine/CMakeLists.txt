@@ -179,6 +179,13 @@ foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_L
 endforeach()
 target_link_libraries(EqApoConcurrentHostsProbe PRIVATE avrt)
 
+add_executable(EqApoSharedHostStreams shared_host_streams.cpp "${EQAPO_ROOT}/helpers/MemoryHelper.cpp")
+foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
+    get_target_property(value EqApoFilterProbe ${property})
+    set_target_properties(EqApoSharedHostStreams PROPERTIES ${property} "${value}")
+endforeach()
+target_link_libraries(EqApoSharedHostStreams PRIVATE avrt winmm)
+
 add_executable(EqApoBrokerTransportProbe broker_transport.cpp "${EQAPO_ROOT}/helpers/MemoryHelper.cpp")
 foreach(property INCLUDE_DIRECTORIES COMPILE_DEFINITIONS LINK_DIRECTORIES LINK_LIBRARIES)
     get_target_property(value EqApoFilterProbe ${property})

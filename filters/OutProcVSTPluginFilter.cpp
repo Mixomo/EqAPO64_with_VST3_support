@@ -129,7 +129,11 @@ vector<wstring> OutProcVSTPluginFilter::initialize(float sampleRate, unsigned ma
     brokerMode=!analysisMode;
     if(!analysisMode && !hostId.empty() && !guiUserSid.empty()) {
         auto endpoint=std::make_unique<EqApoControl::ControlEndpointOwner>();
-        if(endpoint->create(hostId,guiUserSid,EqApoControl::controlIdentity(vstConfig.libraryPath,vstConfig.classUID,vstConfig.vst3ClassIndex),sampleRate,channelCount,false))controlEndpoint=std::move(endpoint);
+        // Another live stream (for example a recorder's second capture stream)
+        // may already own this module's controls; then this one runs the
+        // plug-in on its own with the saved state instead of taking them over.
+        if(endpoint->create(hostId,guiUserSid,EqApoControl::controlIdentity(vstConfig.libraryPath,vstConfig.classUID,vstConfig.vst3ClassIndex),sampleRate,channelCount,false,controlStream))controlEndpoint=std::move(endpoint);
+        else if(controlStream)TraceF(L"OutProcVSTPlugin: controls of %s are owned by another audio stream; processing with the saved state",vstConfig.libraryPath.c_str());
     }
     transitionLaunchFailed.store(!startHost(),std::memory_order_release);
     if(analysisMode && sharedHeader && processHandle) {

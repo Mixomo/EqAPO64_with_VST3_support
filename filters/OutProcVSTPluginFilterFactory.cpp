@@ -106,6 +106,7 @@ vector<IFilter*> OutProcVSTPluginFilterFactory::createFilter(const wstring& conf
                 +L":"+std::to_wstring(guiUserSid.size())+L":"+guiUserSid;
 			filter = new(mem) OutProcVSTPluginFilter(libPath, chunkData, paramMap, hostId, engine != nullptr && engine->isAnalysisMode(), vst3ClassIndex, classUID,guiUserSid,engine?engine->getBrokerInstanceId(hostId,identitySignature):L"");
             filter->setHybridLatency(zeroLatency);
+            if(engine)filter->setControlStream(engine->getControlStream());
 		}
 	}
 

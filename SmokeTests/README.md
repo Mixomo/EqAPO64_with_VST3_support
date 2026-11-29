@@ -91,6 +91,21 @@ owned VST2 fixture.
   expected gain; there is valid audio rather than a permanently dry or silent path.
 - **Output:** `transport.json`.
 
+### Two Streams Sharing One VST Module
+
+`EqApoSharedHostStreams` creates two audio engines in one process that load the
+same `VSTPlugin:` line (same HostId), as audiodg does when an app such as Windows
+Voice Recorder opens a preview stream and a recording stream on one device.
+
+- **What it tests:** the first stream owns the module's controls and the second one
+  gets its own plug-in copy; both must be processed, and nothing may open a plug-in
+  window that was not requested.
+- **Expected:** `PASS`, both levels at the wet gain `0.025` (dry is `0.1`) and
+  `panels=0`.
+- **Output:** `shared-host-streams.json`. Pass the fixture as an absolute path.
+- **Limits:** no installed audiodg or Voice Recorder; it uses the installed broker,
+  so a host fix must be installed before this test can confirm it.
+
 ### Panel Visibility During Graph Replacement
 
 With `-WithFixtureGui`, the Core suite runs `EqApoPanelVisibility` against the

@@ -56,6 +56,13 @@ struct alignas(64) ControlIndex {
     std::uint64_t identity=0;
     std::atomic<std::uint64_t> generation{0};
     std::atomic<std::uint64_t> pendingGeneration{0};
+    // The audio stream that owns this module's controls and panel. Several
+    // streams can run the same configuration line at once (for example a
+    // recorder's preview and recording streams, or several Voicemeeter
+    // buses); only one may publish generations, the others run the plug-in
+    // from the saved configuration. The token's high 32 bits are the owning
+    // process id. Fits in the existing 64-byte padding.
+    std::atomic<std::uint64_t> ownerStream{0};
 };
 constexpr std::uint32_t controlMagic=0x434F5045;
 
@@ -88,12 +95,19 @@ public:
     ~ControlEndpointOwner() {
         if(index && generation) {auto expected=generation;index->generation.compare_exchange_strong(expected,0,std::memory_order_acq_rel);
             expected=generation;index->pendingGeneration.compare_exchange_strong(expected,0,std::memory_order_acq_rel);}
+        if(index && stream && !index->generation.load(std::memory_order_acquire) && !index->pendingGeneration.load(std::memory_order_acquire)) {
+            auto expected=stream;index->ownerStream.compare_exchange_strong(expected,0,std::memory_order_acq_rel);
+        }
         if(nativeView)UnmapViewOfFile(nativeView);if(nativeViewHandle)CloseHandle(nativeViewHandle);
         if(monitor)UnmapViewOfFile(monitor);if(monitorHandle)CloseHandle(monitorHandle);
         if(mailbox)UnmapViewOfFile(mailbox);if(index)UnmapViewOfFile(index);
         if(mailboxHandle)CloseHandle(mailboxHandle);if(indexHandle)CloseHandle(indexHandle);
     }
-    bool create(const std::wstring& session,const std::wstring& guiSid,std::uint64_t identity,double monitorRate=48000,unsigned monitorChannels=2,bool publishNow=true) {
+    // ownerStream: a token unique to the calling audio stream, with the
+    // process id in its high 32 bits (0 = no ownership check). A later graph
+    // of the same stream may replace the current generation; another stream
+    // is refused while its owner process lives (released on close).
+    bool create(const std::wstring& session,const std::wstring& guiSid,std::uint64_t identity,double monitorRate=48000,unsigned monitorChannels=2,bool publishNow=true,std::uint64_t ownerStream=0) {
         if(index || !validSessionId(session))return false;
         const auto user=canonicalSid(guiSid),creator=canonicalSid(currentUserSid());
         if(user.empty() || creator.empty())return false;
@@ -117,6 +131,7 @@ public:
             new(index) ControlIndex();index->identity=identity;
             index->magic.store(controlMagic,std::memory_order_release);
         }
+        if(ownerStream && !claimStream(ownerStream)) {LocalFree(descriptor);return false;}
         GUID unique{};if(FAILED(CoCreateGuid(&unique))) {LocalFree(descriptor);return false;}
         std::memcpy(&generation,&unique,sizeof(generation));if(!generation)generation=1;
         const auto previousGeneration=index->generation.load(std::memory_order_acquire);
@@ -175,6 +190,21 @@ public:
         else index->pendingGeneration.store(generation,std::memory_order_release);
         return true;
     }
+    bool claimStream(std::uint64_t candidate) noexcept {
+        for(;;) {
+            auto owner=index->ownerStream.load(std::memory_order_acquire);
+            if(owner==candidate){stream=candidate;return true;}
+            if(owner && processAlive(static_cast<std::uint32_t>(owner>>32)))return false;
+            if(index->ownerStream.compare_exchange_strong(owner,candidate,std::memory_order_acq_rel)){stream=candidate;return true;}
+        }
+    }
+    static bool processAlive(std::uint32_t pid) noexcept {
+        if(!pid)return false;
+        if(pid==GetCurrentProcessId())return true;
+        HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,pid);
+        if(!process)return GetLastError()==ERROR_ACCESS_DENIED;
+        const bool alive=WaitForSingleObject(process,0)==WAIT_TIMEOUT;CloseHandle(process);return alive;
+    }
     // Only preallocated atomics on the audio owner; publish after valid wet audio.
     void activate() noexcept {
         if(!index || index->generation.load(std::memory_order_acquire)==generation)return;
@@ -207,7 +237,7 @@ private:
     MonitorMailbox* monitor=nullptr;
     NativeViewChannel* nativeView=nullptr;
     ControlIndex* index=nullptr;ParameterMailbox* mailbox=nullptr;
-    std::uint64_t generation=0;
+    std::uint64_t generation=0,stream=0;
 };
 
 // GUI mirror worker only. Resolves handles here, never in the APO callback.

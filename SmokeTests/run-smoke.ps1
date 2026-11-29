@@ -35,7 +35,7 @@ $targets=@('EqApoRealtimeTests','EqApoContractTests','EqApoTransportSmoke','EqAp
     'EqApoOutProcConfigTests','EqApoGuiObjectTests','EqApoConfigurationWriterTests','EqApoMonitorMailboxTests',
     'EqApoParameterMailboxTests','EqApoControlEndpointTests','EqApoHandleInheritanceTests','EqApoBrokerStreamScopeTests','EqApoPanelIdleTests',
     'EqApoAsymmetricFixture','EqApoAsymmetricChannels','EqApoRoutingFixture','EqApoPanelVisibility',
-    'EqApoStatePersistence','EqApoBrokerStatePersistence')
+    'EqApoStatePersistence','EqApoBrokerStatePersistence','EqApoSharedHostStreams')
 & cmake --build $build --config Release --target @targets *> (Join-Path $results 'build.log')
 Check-Exit 'Build harnesses'
 $release=Join-Path $build 'Release'
@@ -120,6 +120,10 @@ if ($Suite -in @('Transport','All')) {
     Check-Exit 'Transport timeline (128-frame callbacks)'
     & (Join-Path $transport 'EqApoTransportSmoke.exe') $fixture (Join-Path $results 'transport-zero-latency-block128.json') $SmokeSeconds --oracle '#7' 0.25 --zero-latency --block 128
     Check-Exit 'Transport zero-latency timeline (128-frame callbacks)'
+    # Two streams on one device (for example Sound Recorder's preview and
+    # recording streams) share the VST module's HostId; both must be processed.
+    & (Join-Path $release 'EqApoSharedHostStreams.exe') $fixture $results (Join-Path $results 'shared-host-streams.json')
+    Check-Exit 'Two streams sharing one VST module'
     if ($SmokeSeconds -ge 25) {
         & (Join-Path $transport 'EqApoTransportSmoke.exe') $fixture (Join-Path $results 'recovery.json') $SmokeSeconds --oracle '#7' 0.25 --faults
         Check-Exit 'Transport recovery'

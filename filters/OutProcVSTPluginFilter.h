@@ -58,6 +58,10 @@ public:
     bool publishParameter(std::uint64_t generation,std::uint32_t id,double value,int offset=0) noexcept;
     // Hybrid zero-latency mode; set by the factory before initialize().
     void setHybridLatency(bool enabled) noexcept {hybridLatency=enabled;}
+    // The audio stream running this filter. Only one stream owns a module's
+    // panel and live controls; others process with the saved state.
+    void setControlStream(std::uint64_t stream) noexcept {controlStream=stream;}
+    bool ownsControls() const noexcept {return controlEndpoint!=nullptr;}
     bool getHybridLatency() const noexcept {return hybridLatency;}
     bool isHybridActive() const noexcept {return audioClient.syncActive();}
     bool hasHybridFallenBack() const noexcept {return audioClient.syncFellBack();}
@@ -66,6 +70,7 @@ public:
 private:
     static void syncWait(void* context,OutProcAudioSlot* slot) noexcept;
     bool hybridLatency=false,hybridActiveLogged=false,hybridFallbackLogged=false;
+    std::uint64_t controlStream=0;
     HANDLE syncTimer=nullptr;
     LONGLONG syncBudget100ns=0;
     DWORD syncBudgetMs=1;
