@@ -49,6 +49,7 @@ to demonstrate. A failure stops the master and leaves the existing logs availabl
 | `EqApoParameterMailboxTests` | Concurrent parameter delivery, ordering, identities, offsets, generation ownership and overflow. | Accepted events are consumed consistently; stale generations cannot consume new events and full queues are handled explicitly. |
 | `EqApoControlEndpointTests` | Named control IPC, permissions, plug-in identity, replacement/cleanup, native-view handoff and X-close/reopen with a retired worker still alive. | Correct owners can communicate; incorrect identities are rejected, open/hidden panels retain their generation and reopening a closed panel targets the current generation. |
 | `EqApoBrokerStreamScopeTests` | Worker identity across repeated configuration saves while bypassed, adjacent active generations, format changes and module removal. | A bypassed module reuses its compatible identity; active generations stay independent and removed/incompatible modules do not reuse it. |
+| `EqApoSpeakerRoutingTests` | Speaker routing of up-mixing VST3 outputs (4.1, 5.1, 6.1, 7.1, 7.1 panorama) on quad, 5.1 and 7.1 devices. | 4.1 surrounds reach the rear pair and LFE the LFE speaker, matching layouts are identity, unsupported layouts keep the index mapping. |
 | `EqApoPanelIdleTests` (with `-WithFixtureGui`) | A retained session stops receiving audio while its panel remains open; meter decay, hidden updates, resumed processing and panel closure. | The meter falls to zero and returns on resumed audio; the same worker/window survives Hide/Show, with no orphan after close. Output: `panel-idle.log`. |
 | `EqApoHandleInheritanceTests` | Child-process inheritance of session handles. | The explicitly allowed handle reaches the child; unrelated handles do not. |
 | `EqApoContractTests` | Built-in DSP contracts and VST3 fixture class/state/parameter behavior, automation offsets, malformed-state rejection and native scale/resize requests. | DSP matches its reference, state restores correctly, invalid classes/state are rejected and repeated scale changes do not accumulate size errors. |
@@ -72,6 +73,10 @@ owned VST2 fixture.
   that rejects any second bus-layout negotiation and requests one plug-in I/O
   restart. Expected: processing and parameter/state checks still pass, proving
   the host re-prepares the same selected layout instead of negotiating it again.
+- **VST3 bus activation check:** Core runs `EqApoVstLevelProbe --expect 1` with a
+  test fault that, like older JUCE plug-ins, forgets bus activation on every
+  layout change and then leaves the output untouched. Expected: `LEVEL 1 1` in `fixture-vst3-bus-activation.log`, proving the host activates the
+  buses after the layout. Without the fix it reads `1.739`, the probe's fill value.
 - **Expected:** all supported combinations finish without a crash or NaN/Inf;
   restored parameters match their saved values. Unsupported double precision is
   skipped according to the plug-in capability.
@@ -105,6 +110,75 @@ Voice Recorder opens a preview stream and a recording stream on one device.
 - **Output:** `shared-host-streams.json`. Pass the fixture as an absolute path.
 - **Limits:** no installed audiodg or Voice Recorder; it uses the installed broker,
   so a host fix must be installed before this test can confirm it.
+
+### Repeated Configuration Saves
+
+`EqApoReloadChurn` loads the fixture as a `VSTPlugin:` row in one audio engine,
+then saves the configuration 16 times while audio runs, switching the module's
+gain between 0.25 and 0.5, as when a user keeps editing the chain in the
+Configuration Editor.
+
+- **What it tests:** every save is heard with its own gain, and saves do not pile
+  up plug-in workers: a VST row alternates between two workers (the one of the
+  save before last is reused) instead of starting a new one per save.
+- **Expected:** `PASS`, every phase `level` = 0.1 × gain, and at most 4 plug-in
+  host processes above the count before the test.
+- **Output:** `reload-churn.json`. Pass the fixture as an absolute path.
+
+### Second Stream Follows the Open Panel
+
+`EqApoPanelFollow` opens two capture engines on the same `VSTPlugin:` row
+(`#7` gain 0.25), as when a call app and a recorder use one microphone. The
+first owns the module's controls. The test then publishes a panel checkpoint
+(gain 0.5, later 0.25) into the owner's real control mapping, as an open native
+panel does, without saving the configuration, and opens a third engine.
+
+- **What it tests:** streams without the controls play the state the open panel
+  published: a running stream receives the changed parameters, and a stream
+  opened afterwards starts with them, instead of the older saved state.
+- **Expected:** `PASS`, every `level` = 0.1 × the gain of that step.
+- **Output:** `panel-follow.json`. Pass the fixture as an absolute path.
+
+### Playback Resume After a Pause
+
+`EqApoStreamResume` plays the fixture (`#7` gain 0.25) through one audio
+engine, destroys the engine as Windows does when a paused stream closes, waits
+(15 s in the Transport suite), and creates a new engine for the same device.
+
+- **What it tests:** the new engine adopts the plug-in worker its predecessor
+  left idle, so the resumed audio is processed almost at once instead of
+  playing dry while a new worker loads the plug-in.
+- **Expected:** `PASS`, the resumed stream processed by block 8 with at most 6
+  dry blocks (warm-up; a new worker takes about 20), and no new plug-in host
+  process.
+- **Output:** `stream-resume.json`. Pass the fixture as an absolute path. The
+  running plug-in broker must be from this build (its idle workers stay loaded
+  for 60 s; older brokers release them after 5 s).
+
+### Shared Transport for Consecutive VST Modules
+
+`EqApoChainLatency` plays a step through two fixture modules (`#7` gain 0.5
+each, 257 samples of latency each) at 48 kHz with 480-frame callbacks, in three
+configurations: the two modules in a row, the same with `Preamp: 0 dB` between
+them, and the two in a row with `EQAPO_VST_CHAIN=0`.
+
+- **What it tests:** consecutive modules share one transport (the first worker
+  forwards its blocks to the second), so the chain adds one transport delay;
+  both plug-ins still process the audio.
+- **Expected:** `PASS`; the chained delay is the modules' own 514 samples plus
+  at most two blocks (994 on an idle machine), at least 400 samples less than
+  both references (1474), and all three levels are 0.025 (0.1 x 0.5 x 0.5).
+- **Output:** `chain-latency.json`. Pass the fixture as an absolute path. The
+  running plug-in broker must be from this build (protocol version 8).
+- **Optional 4th argument:** the path of a plug-in that fails in Equalizer APO
+  (for example Analog Obsession `MoMa.vst3`). It is placed between the two
+  fixtures, and the chain must still play both fixtures (level 0.025) on one
+  transport: a failing module passes the audio through or leaves the chain.
+
+`EqApoRealtimeTests` also covers the chained head and tail timelines without a
+broker: the head plays its input unchanged with no latency, the tail plays both
+plug-ins one transport delay late, and when the head's worker stops forwarding
+the tail publishes its own input and keeps only its own plug-in's latency.
 
 ### Panel Visibility During Graph Replacement
 
@@ -228,6 +302,7 @@ cmake --build .\_build\smoke --config Release --target <TARGET_NAME>
 
 | Target | What it tests | Expected result |
 |---|---|---|
+| `EqApoVstLevelProbe` | Whether any VST2/VST3 passes audio with its default settings, fresh and after a state restore, in 64- or 32-bit (`--float`), with `--channels`, `--rate`, `--block` and `--amplitude` for the test signal. `--state` prints the saved state as a `ChunkData` value for a `VSTPlugin:` line. `--params` lists the parameters and retests the state and each parameter on its own; `--trace` names the module and C++ type of an exception a plug-in throws. | `LEVEL <fresh> <restored>` near the plug-in's own gain. `1.739` means the plug-in left the output untouched; `0` means it wrote silence. |
 | `EqApoFilterProbe` / `EqApoFilterProbeV2` | Parameter changes through production filters with configurable processing/oracle settings. | Finite PCM and the specified before/after audio relationship. |
 | `EqApoLiveParameterProbe` | Parameter delivery to a persistent processor, optionally paired with a panel. | The expected audio change reaches DSP and remains valid in the requested phases. |
 | `EqApoLifecycleProbe` / `EqApoLifecycleProbeV2` | Repeated bypass, reload, unload and load while an independent PCM clock runs. | Every requested phase finishes; wet/dry RMS matches the oracle and settled regions contain no unexpected zero blocks. |
@@ -262,7 +337,7 @@ Run `powershell -NoProfile -ExecutionPolicy Bypass -File SmokeTests/run-multicha
 
 The suite runs 150 cases: stereo decoders with surround output, independently variable input/output buses, fixed stereo and fixed surround plugins, symmetric layouts, and device-format changes on the same instance. It checks individual PCM values in both direct SDK processing and separate workers using the actual audio transport. Expected result: every layout and channel oracle passes, state survives format changes, and owned workers shut down. It does not select an audio device, alter `config.txt`, certify a physical AVR, or require a commercial VST. Device-specific captures, private experiments and personal settings belong in ignored `output/`, `SmokeTests/private/` or `*.local.*` files.
 
-The Core suite also builds `EqApoAsymmetricFixture` and runs `EqApoAsymmetricChannels`. The fixture requires a stereo input and accepts 5.1 or 7.1 output, rejecting equal input/output channel counts. The test checks 44.1/48/96 kHz, float32/float64, variable blocks, and a distinct expected PCM value on every output channel. It also checks all six/eight channels through an independently launched worker and the actual shared-memory audio transport. Success requires correct bus negotiation and channel values; nonzero or finite audio alone is insufficient. These are virtual multichannel tests, not certification of an installed APO or physical surround device.
+The Core suite also builds `EqApoAsymmetricFixture` and runs `EqApoAsymmetricChannels`. The fixture requires a stereo input and accepts 5.1 or 7.1 output, rejecting equal input/output channel counts. The test checks 44.1/48/96 kHz, float32/float64, variable blocks, and a distinct expected PCM value on every output channel. It also checks all six/eight channels through an independently launched worker and the actual shared-memory audio transport. Success requires correct bus negotiation and channel values; nonzero or finite audio alone is insufficient. A second run with `decoder41` as fifth argument makes the fixture a stereo to 4.1 (L R LFE Ls Rs) decoder, like RetroSurround's 4.1 mode: on 5.1 and 7.1 the worker must route LFE to channel 3 and the surround pair to channels 4 and 5 (rear right included), leaving the center and side channels silent. These are virtual multichannel tests, not certification of an installed APO or physical surround device.
 
 `EqApoRoutingFixture` and `engine/test_flexible_channel_layouts.py` extend that test to five capabilities: variable input with fixed stereo output, fixed stereo input with variable output, fixed stereo buses, fixed 5.1 buses, and symmetric variable buses. Every capability is tested against virtual stereo, 5.1 and 7.1 devices. Each mode checks 18 sample-rate/precision combinations, four format changes on the same instance (`2 → 6 → 8 → 2`) with preserved gain, and three worker/IPC cases. Expected PCM checks cover independent input/output negotiation, silent unavailable inputs, discarded unavailable outputs, and stereo effects repeated over multichannel pairs. Shorter plugin output buses leave the remaining channels silent. No automatic surround downmix or speaker remapping is introduced. Run separately with `python SmokeTests/engine/test_flexible_channel_layouts.py --harness "<CHANNEL_HARNESS_EXE>" --fixture "<ROUTING_FIXTURE_BINARY>" --host "<HOST_EXE>" --output "<RESULTS_DIRECTORY>"`. The Core suite runs it automatically.
 

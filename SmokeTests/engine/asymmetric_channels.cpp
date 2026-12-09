@@ -15,7 +15,8 @@ int wmain(int argc,wchar_t** argv){
     const bool routing=argc==5;
     if(routing)SetEnvironmentVariableW(L"EQAPO_FIXTURE_LAYOUT",mode.c_str());
     const auto inputCount=[&](unsigned channels){return mode==L"fixed-surround"?6u:(mode==L"input-only" || mode==L"symmetric")?channels:2u;};
-    const auto outputCount=[&](unsigned channels){return mode==L"fixed-surround"?6u:mode==L"decoder"?(channels==8?8u:6u):(mode==L"input-only" || mode==L"fixed-stereo")?2u:channels;};
+    const bool quad=mode==L"decoder41";
+    const auto outputCount=[&](unsigned channels){return quad?5u:mode==L"fixed-surround"?6u:mode==L"decoder"?(channels==8?8u:6u):(mode==L"input-only" || mode==L"fixed-stereo")?2u:channels;};
     const auto expectedDirect=[](unsigned c,unsigned inputs){return .1*(c%inputs+1)*.25*(c+1)/8;};
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     std::ofstream report(argv[3]);unsigned cases=0;
@@ -59,7 +60,13 @@ int wmain(int argc,wchar_t** argv){
         }
         for(unsigned channels:{2u,6u,8u}){
             const auto inputs=inputCount(channels),outputs=outputCount(channels),stride=(std::max)(inputs,outputs);
-            const auto expected=[&](unsigned c){const auto base=c/stride*stride,local=c%stride,source=base+local%inputs;
+            const auto expected=[&](unsigned c){
+                // 4.1 on a 5.1 or 7.1 device goes by speaker: L R to the
+                // front pair, LFE to the LFE, Ls Rs to the rear pair; the
+                // center (and the side pair) stay silent.
+                if(quad && channels>=6){const int source[8]={0,1,-1,2,3,4,-1,-1};
+                    return source[c]<0?0.:.1*(source[c]%2+1)*.25*(source[c]+1)/8;}
+                const auto base=c/stride*stride,local=c%stride,source=base+local%inputs;
                 if(local>=outputs || source>=channels || (!routing && source>=2))return 0.;
                 return .1*(source+1)*.25*(local+1)/8;};
             GUID guid{};CoCreateGuid(&guid);wchar_t text[64]{};StringFromGUID2(guid,text,64);

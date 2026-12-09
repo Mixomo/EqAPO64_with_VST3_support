@@ -39,6 +39,9 @@ public:
     virtual bool isReadyForTransition() const noexcept {return true;}
     virtual unsigned getAnalysisStatus() const noexcept {return 0;}
     virtual double getAnalysisCpuMilliseconds() const noexcept {return 0;}
+    // Analysis only: the filter runs a plug-in copy whose response can settle
+    // after loading (background loading, parameter smoothing).
+    virtual bool isAnalysisClone() const noexcept {return false;}
 	// request that the channelNames returned by initialize become the new selection
 	virtual bool getSelectChannels() {return false;}
 	// return value is the channelNames vector, which may contain additional or fewer channel names

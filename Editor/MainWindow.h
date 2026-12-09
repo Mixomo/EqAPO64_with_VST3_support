@@ -52,10 +52,13 @@ public:
 	void save(FilterTable* filterTable, QString path, int retry = 0);
 	bool isEmpty();
 	bool shouldRestart();
-	void startAnalysis();
+	// live: requested by an open VST panel; it does not cancel an analysis
+	// in progress, so continuous edits keep updating the result.
+	void startAnalysis(bool live = false);
 
 protected:
 	void closeEvent(QCloseEvent* event) override;
+	void changeEvent(QEvent* event) override;
 
 private slots:
 	void deviceSelected(int index);
@@ -92,6 +95,11 @@ private slots:
 	void on_actionResetAllFileSpecificPreferences_triggered();
 
 private:
+	// The analysis panel is on screen: shown, not a hidden dock tab, and the
+	// window is not minimized. Requests made while it is not are skipped and
+	// replaced by one refresh when it is shown again.
+	bool isAnalysisOnScreen() const;
+	bool analysisSkipped = false;
 	FilterTable* addTab(QString title, QString tooltip, QString configPath, QList<QString> lines);
 	void getDeviceAndChannelMask(std::shared_ptr<AbstractAPOInfo>* selectedDevice, int* channelMask);
 	bool askForClose(int tabIndex);

@@ -21,6 +21,7 @@
 
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <QWidget>
 #include <QVariantMap>
 
@@ -48,8 +49,13 @@ public:
     // row text (for example an open VST panel). Returns true when store()
     // must be called again before the row widget is destroyed or saved.
     virtual bool commitPendingState() { return false; }
+    // State that is live but not yet in the row text, for the analysis
+    // (an open VST panel). Returns false when the row text is current.
+    virtual bool getLiveState(std::wstring& hostId, std::wstring& chunkData, std::unordered_map<std::wstring, float>& paramMap) const { return false; }
 
 signals:
 	void updateModel();
 	void updateChannels();
+	// The live state changed without a row text change; rerun the analysis.
+	void liveStateChanged();
 };

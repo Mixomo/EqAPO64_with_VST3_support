@@ -40,6 +40,7 @@ public:
 	void prepareDelete() override;
     bool flushPendingEdits() override {return child->flushPendingEdits();}
     bool commitPendingState() override {return child->commitPendingState();}
+    bool getLiveState(std::wstring& hostId, std::wstring& chunkData, std::unordered_map<std::wstring, float>& paramMap) const override;
 
 private slots:
 	void on_actionPowerOn_toggled(bool checked);

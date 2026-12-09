@@ -31,6 +31,7 @@ CommentFilterGUI::CommentFilterGUI(IFilterGUI* child, bool isComment)
 	this->child = child;
 	connect(child, SIGNAL(updateModel()), this, SIGNAL(updateModel()));
 	connect(child, SIGNAL(updateChannels()), this, SIGNAL(updateChannels()));
+	connect(child, &IFilterGUI::liveStateChanged, this, &IFilterGUI::liveStateChanged);
 
 	ui->horizontalLayout->removeItem(ui->horizontalSpacer);
 	ui->horizontalLayout->addWidget(child);
@@ -83,6 +84,12 @@ void CommentFilterGUI::storePreferences(QVariantMap& prefs)
 void CommentFilterGUI::prepareDelete()
 {
 	child->prepareDelete();
+}
+
+bool CommentFilterGUI::getLiveState(std::wstring& hostId, std::wstring& chunkData, std::unordered_map<std::wstring, float>& paramMap) const
+{
+	// A bypassed row is not processed, so it has nothing to analyze.
+	return ui->actionPowerOn->isChecked() && child->getLiveState(hostId, chunkData, paramMap);
 }
 
 void CommentFilterGUI::on_actionPowerOn_toggled(bool checked)

@@ -33,9 +33,9 @@ Check-Exit 'Configure harnesses'
 $targets=@('EqApoRealtimeTests','EqApoContractTests','EqApoTransportSmoke','EqApoVstSmoke','EqApoFixture','EqApoFixtureVST2',
 	'EqApoVstLayoutPersistence',
     'EqApoOutProcConfigTests','EqApoGuiObjectTests','EqApoConfigurationWriterTests','EqApoMonitorMailboxTests',
-    'EqApoParameterMailboxTests','EqApoControlEndpointTests','EqApoHandleInheritanceTests','EqApoBrokerStreamScopeTests','EqApoPanelIdleTests',
+    'EqApoParameterMailboxTests','EqApoControlEndpointTests','EqApoHandleInheritanceTests','EqApoBrokerStreamScopeTests','EqApoSpeakerRoutingTests','EqApoPanelIdleTests',
     'EqApoAsymmetricFixture','EqApoAsymmetricChannels','EqApoRoutingFixture','EqApoPanelVisibility',
-    'EqApoStatePersistence','EqApoBrokerStatePersistence','EqApoSharedHostStreams')
+    'EqApoStatePersistence','EqApoBrokerStatePersistence','EqApoSharedHostStreams','EqApoVstLevelProbe','EqApoReloadChurn','EqApoStreamResume','EqApoChainLatency','EqApoPanelFollow')
 & cmake --build $build --config Release --target @targets *> (Join-Path $results 'build.log')
 Check-Exit 'Build harnesses'
 $release=Join-Path $build 'Release'
@@ -53,13 +53,15 @@ if ($Suite -in @('Core','All')) {
     $asymmetric=Join-Path $build 'VST3\Release\EqApoAsymmetricFixture.vst3\Contents\x86_64-win\EqApoAsymmetricFixture.vst3'
     & (Join-Path $release 'EqApoAsymmetricChannels.exe') $asymmetric $vstHostPath (Join-Path $results 'asymmetric-channels.json') *> (Join-Path $results 'asymmetric-channels.log')
     Check-Exit 'Asymmetric surround buses and worker PCM'
+    & (Join-Path $release 'EqApoAsymmetricChannels.exe') $asymmetric $vstHostPath (Join-Path $results 'quad-lfe-decoder.json') decoder41 *> (Join-Path $results 'quad-lfe-decoder.log')
+    Check-Exit '4.1 decoder routed to the device speakers'
     $routing=Join-Path $build 'VST3\Release\EqApoRoutingFixture.vst3\Contents\x86_64-win\EqApoRoutingFixture.vst3'
     & python (Join-Path $PSScriptRoot 'engine\test_flexible_channel_layouts.py') --harness (Join-Path $release 'EqApoAsymmetricChannels.exe') --fixture $routing --host $vstHostPath --output (Join-Path $results 'flexible-channel-layouts') *> (Join-Path $results 'flexible-channel-layouts.log')
     Check-Exit 'Independent and fixed plugin channel layouts'
     & python (Join-Path $PSScriptRoot 'engine\test_scan_diagnostics.py') --host $vstHostPath --plugin $fixture *> (Join-Path $results 'scan-diagnostics.log')
     Check-Exit 'Isolated scanner diagnostics'
     foreach ($target in @('EqApoRealtimeTests','EqApoOutProcConfigTests','EqApoGuiObjectTests','EqApoConfigurationWriterTests',
-        'EqApoMonitorMailboxTests','EqApoParameterMailboxTests','EqApoControlEndpointTests','EqApoHandleInheritanceTests','EqApoBrokerStreamScopeTests')) {
+        'EqApoMonitorMailboxTests','EqApoParameterMailboxTests','EqApoControlEndpointTests','EqApoHandleInheritanceTests','EqApoBrokerStreamScopeTests','EqApoSpeakerRoutingTests')) {
         & (Join-Path $release "$target.exe") *> (Join-Path $results "$target.log")
         Check-Exit $target
     }
@@ -105,6 +107,17 @@ if ($Suite -in @('Core','All')) {
         if($hadFixtureFault){$env:EQAPO_FIXTURE_FAULT=$previousFixtureFault}else{Remove-Item Env:\EQAPO_FIXTURE_FAULT -ErrorAction SilentlyContinue}
     }
     if($layoutExit -ne 0){throw "VST3 layout retention after plugin I/O restart failed ($layoutExit). Results: $results"}
+    # Older JUCE plug-ins forget bus activation on every setBusArrangements and
+    # then leave the output untouched. Buses must be activated after the layout.
+    try {
+        $env:EQAPO_FIXTURE_FAULT='bus-activation-reset'
+        & (Join-Path $release 'EqApoVstLevelProbe.exe') $fixture --expect 1 *> (Join-Path $results 'fixture-vst3-bus-activation.log')
+        $activationExit=$LASTEXITCODE
+    }
+    finally {
+        if($hadFixtureFault){$env:EQAPO_FIXTURE_FAULT=$previousFixtureFault}else{Remove-Item Env:\EQAPO_FIXTURE_FAULT -ErrorAction SilentlyContinue}
+    }
+    if($activationExit -ne 0){throw "VST3 bus activation after layout negotiation failed ($activationExit). Results: $results"}
     $smokeArgs=@('--plugin',(Join-Path $release 'EqApoFixtureVST2.dll'),'--out',(Join-Path $results 'fixture-vst2.json'))
     if ($WithFixtureGui) { $smokeArgs += '--gui' }
     & (Join-Path $release 'EqApoVstSmoke.exe') @smokeArgs
@@ -124,6 +137,23 @@ if ($Suite -in @('Transport','All')) {
     # recording streams) share the VST module's HostId; both must be processed.
     & (Join-Path $release 'EqApoSharedHostStreams.exe') $fixture $results (Join-Path $results 'shared-host-streams.json')
     Check-Exit 'Two streams sharing one VST module'
+    # Repeated saves while audio runs (editing the chain in the Editor): each
+    # save must be heard, and a VST row alternates two workers, never one per save.
+    & (Join-Path $release 'EqApoReloadChurn.exe') $fixture $results (Join-Path $results 'reload-churn.json')
+    Check-Exit 'Repeated configuration saves'
+    # Streams without the module's controls (a call app next to a recorder on
+    # one microphone) play what the open panel set, not the older saved state.
+    & (Join-Path $release 'EqApoPanelFollow.exe') $fixture $results (Join-Path $results 'panel-follow.json')
+    Check-Exit 'Second stream follows the open panel'
+    # Playback paused until the stream closes: the next engine of the device
+    # reclaims the idle plug-in worker, so resuming is not dry while one loads.
+    & (Join-Path $release 'EqApoStreamResume.exe') $fixture $results (Join-Path $results 'stream-resume.json') 15
+    Check-Exit 'Playback resume after a 15 s pause'
+    # Consecutive buffered VST modules share one transport: two modules add one
+    # transport delay, not two (compared with a Preamp between them and with
+    # EQAPO_VST_CHAIN=0).
+    & (Join-Path $release 'EqApoChainLatency.exe') $fixture $results (Join-Path $results 'chain-latency.json')
+    Check-Exit 'Shared transport for consecutive VST modules'
     if ($SmokeSeconds -ge 25) {
         & (Join-Path $transport 'EqApoTransportSmoke.exe') $fixture (Join-Path $results 'recovery.json') $SmokeSeconds --oracle '#7' 0.25 --faults
         Check-Exit 'Transport recovery'

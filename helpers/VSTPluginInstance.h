@@ -92,6 +92,8 @@ public:
 		std::vector<Steinberg::Vst::SpeakerArrangement>& outputs) const;
 	bool setVST3BusArrangements(const std::vector<Steinberg::Vst::SpeakerArrangement>& inputs,
 		const std::vector<Steinberg::Vst::SpeakerArrangement>& outputs);
+	// Speaker arrangement of the main VST3 output bus; 0 for VST2 or unknown.
+	Steinberg::Vst::SpeakerArrangement mainOutputArrangement() const;
 
 	void startProcessing();
 	void processDoubleReplacing(double** inputArray, double** outputArray, int frameCount);
@@ -141,6 +143,7 @@ private:
 	bool initializeVST3();
 	void releaseVST3();
 	void configureVST3Buses(int requestedChannelCount);
+	void activateVST3MainBuses();
 	Steinberg::Vst::SpeakerArrangement speakerArrangementForChannelCount(int count) const;
 
 	std::shared_ptr<VSTPluginLibrary> library;

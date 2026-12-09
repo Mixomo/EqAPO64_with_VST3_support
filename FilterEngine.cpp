@@ -1,4 +1,4 @@
-﻿/*
+/*
     This file is part of EqualizerAPO, a system-wide equalizer.
     Copyright (C) 2014  Jonas Thedering
 
@@ -75,6 +75,21 @@ using namespace mup;
 
 namespace
 {
+// Counts a callback that is reading a graph, so a format renegotiation on the
+// engine thread never frees it underneath the callback.
+struct ReaderGuard
+{
+	explicit ReaderGuard(std::atomic<unsigned>& counter) : counter(counter)
+	{
+		++counter;
+	}
+	~ReaderGuard()
+	{
+		--counter;
+	}
+	std::atomic<unsigned>& counter;
+};
+
 template<typename Sample>
 void bypassInterleaved(Sample* output, const Sample* input, unsigned inputChannels, unsigned outputChannels, unsigned frameCount)
 {
@@ -131,6 +146,7 @@ FilterEngine::FilterEngine()
 	  currentConfig(nullptr),
 	  nextConfig(nullptr),
 	  previousConfig(nullptr),
+	  graphReaders(0),
 	  transitionCounter(0)
 {
 	InitializeCriticalSection(&loadSection);
@@ -182,7 +198,18 @@ FilterEngine::~FilterEngine()
 		threadHandle = NULL;
 	}
 
+	if (!analysisMode && independentBrokerGenerations)
+		brokerStreamScope.park(brokerParkingKey());
+
 	cleanupConfigurations();
+
+	// The notification thread has stopped and no audio callback can be running
+	// here, so deferred graphs are safe to reclaim.
+	for (FilterConfiguration* retired : retiredConfigs)
+		releaseConfiguration(retired);
+	retiredConfigs.clear();
+
+	releaseFilterInfos();
 
 	for (IFilterFactory* factory : factories)
 		delete factory;
@@ -253,6 +280,13 @@ void FilterEngine::initialize(float sampleRate, unsigned inputChannelCount, unsi
 	this->analysisMode = !customPath.empty() && !isolatedLiveAudit;
     wchar_t splitOption[4]{};
     independentBrokerGenerations=!(isolatedLiveAudit && GetEnvironmentVariableW(L"EQAPO_ENGINE_SPLIT_GRAPHS_AUDIT",splitOption,4)==1 && splitOption[0]==L'0');
+    if(!analysisMode && independentBrokerGenerations) {
+        // The graphs of an earlier initialize are gone and their plug-in
+        // workers idle: let the new graph reclaim them. A new engine adopts
+        // the workers parked by the previous engine of this device and stage.
+        brokerStreamScope.reclaimAll();
+        if(!brokerScopeAdopted){brokerScopeAdopted=true;brokerStreamScope.adopt(brokerParkingKey());}
+    }
 	this->transitionCounter = 0;
 	this->transitionLength = (unsigned)(sampleRate / 100);
 	resizeBuffers(maxFrameCount);
@@ -328,53 +362,67 @@ void FilterEngine::loadConfig(const wstring& customPath)
     if(independentBrokerGenerations)brokerStreamScope.beginGeneration();
 	if (previousConfig != NULL)
 	{
-		previousConfig.load(std::memory_order_acquire)->~FilterConfiguration();
-		MemoryHelper::free(previousConfig);
+		FilterConfiguration* previous = previousConfig.load(std::memory_order_acquire);
 		previousConfig = NULL;
+		releaseConfiguration(previous);
 	}
 
-	allChannelNames = ChannelHelper::getChannelNames(max(realChannelCount, outputChannelCount), channelMask);
-
-	currentChannelNames = allChannelNames;
-	lastChannelNames.clear();
-	lastNewChannelNames.clear();
-	watchRegistryKeys.clear();
-	parser->ClearVar();
-
-	for (vector<IFilterFactory*>::const_iterator it = factories.cbegin(); it != factories.cend(); it++)
+	try
 	{
-		IFilterFactory* factory = *it;
-		vector<IFilter*> newFilters = factory->startOfConfiguration();
-		if (!newFilters.empty())
-			addFilters(newFilters);
+		allChannelNames = ChannelHelper::getChannelNames(max(realChannelCount, outputChannelCount), channelMask);
+
+		currentChannelNames = allChannelNames;
+		lastChannelNames.clear();
+		lastNewChannelNames.clear();
+		watchRegistryKeys.clear();
+		parser->ClearVar();
+
+		for (vector<IFilterFactory*>::const_iterator it = factories.cbegin(); it != factories.cend(); it++)
+		{
+			IFilterFactory* factory = *it;
+			vector<IFilter*> newFilters = factory->startOfConfiguration();
+			if (!newFilters.empty())
+				addFilters(newFilters);
+		}
+
+		if (customPath.empty())
+			loadConfigFile(configPath + L"\\config.txt");
+		else
+			loadConfigFile(customPath);
+
+		for (vector<IFilterFactory*>::const_iterator it = factories.cbegin(); it != factories.cend(); it++)
+		{
+			IFilterFactory* factory = *it;
+			vector<IFilter*> newFilters = factory->endOfConfiguration();
+			if (!newFilters.empty())
+				addFilters(newFilters);
+		}
+
+		if (independentBrokerGenerations) brokerStreamScope.endGeneration();
+		void* mem = MemoryHelper::alloc(sizeof(FilterConfiguration));
+		if (mem == NULL)
+			throw bad_alloc();
+		FilterConfiguration* config = new(mem) FilterConfiguration(this, filterInfos, (unsigned)allChannelNames.size());
+
+		filterInfos.clear();
+
+		double loadTime = timer.stop();
+		TraceF(L"Finished loading configuration after %lf milliseconds", loadTime * 1000.0);
+
+		if (currentConfig == NULL)
+			currentConfig = config;
+		else
+			nextConfig = config;
 	}
-
-	if (customPath.empty())
-		loadConfigFile(configPath + L"\\config.txt");
-	else
-		loadConfigFile(customPath);
-
-	for (vector<IFilterFactory*>::const_iterator it = factories.cbegin(); it != factories.cend(); it++)
+	catch (...)
 	{
-		IFilterFactory* factory = *it;
-		vector<IFilter*> newFilters = factory->endOfConfiguration();
-		if (!newFilters.empty())
-			addFilters(newFilters);
+		// A reload that failed halfway must not leave partially built filters -
+		// and their out-of-process hosts - behind on the next attempt.
+		if (independentBrokerGenerations) brokerStreamScope.endGeneration();
+		releaseFilterInfos();
+		LeaveCriticalSection(&loadSection);
+		throw;
 	}
-
-    if(independentBrokerGenerations)brokerStreamScope.endGeneration();
-	void* mem = MemoryHelper::alloc(sizeof(FilterConfiguration));
-	FilterConfiguration* config = new(mem) FilterConfiguration(this, filterInfos, (unsigned)allChannelNames.size());
-
-	filterInfos.clear();
-
-	double loadTime = timer.stop();
-	TraceF(L"Finished loading configuration after %lf milliseconds", loadTime * 1000.0);
-
-	if (currentConfig == NULL)
-		currentConfig = config;
-	else
-		nextConfig = config;
 
 	LeaveCriticalSection(&loadSection);
 }
@@ -474,7 +522,15 @@ void FilterEngine::loadConfigFile(const wstring& path)
 				}
 
 				if (key == L"")
+				{
+					// Nothing accepts an empty command; release what was created.
+					for (IFilter* filter : newFilters)
+					{
+						filter->~IFilter();
+						MemoryHelper::free(filter);
+					}
 					break;
+				}
 				if (!newFilters.empty())
 				{
 					addFilters(newFilters);
@@ -585,6 +641,7 @@ void FilterEngine::process(float* output, float* input, unsigned frameCount)
 		return;
 	}
 
+	ReaderGuard readerGuard(graphReaders);
 	FilterConfiguration* current = currentConfig.load(std::memory_order_acquire);
 	FilterConfiguration* next = nextConfig.load(std::memory_order_acquire);
 	if (current->isEmpty() && next == nullptr)
@@ -634,6 +691,7 @@ void FilterEngine::process(float** output, float** input, unsigned frameCount)
 		return;
 	}
 
+	ReaderGuard readerGuard(graphReaders);
 	FilterConfiguration* current = currentConfig.load(std::memory_order_acquire);
 	FilterConfiguration* next = nextConfig.load(std::memory_order_acquire);
 	if (current->isEmpty() && next == nullptr)
@@ -686,6 +744,7 @@ void FilterEngine::process(double* output, double* input, unsigned frameCount)
 		return;
 	}
 
+	ReaderGuard readerGuard(graphReaders);
 	FilterConfiguration* current = currentConfig.load(std::memory_order_acquire);
 	FilterConfiguration* next = nextConfig.load(std::memory_order_acquire);
 	if (current->isEmpty() && next == nullptr)
@@ -727,6 +786,7 @@ void FilterEngine::process(double** output, double** input, unsigned frameCount)
 		return;
 	}
 
+	ReaderGuard readerGuard(graphReaders);
 	FilterConfiguration* current = currentConfig.load(std::memory_order_acquire);
 	FilterConfiguration* next = nextConfig.load(std::memory_order_acquire);
 	if (current->isEmpty() && next == nullptr)
@@ -766,8 +826,18 @@ void FilterEngine::addFilters(vector<IFilter*> filters)
 	{
 		IFilter* filter = *it;
 		FilterInfo* filterInfo = (FilterInfo*)MemoryHelper::alloc(sizeof(FilterInfo));
+		if (filterInfo == NULL)
+		{
+			filter->~IFilter();
+			MemoryHelper::free(filter);
+			continue;
+		}
 		filterInfo->filter = filter;
 		filterInfo->inPlace = filter->getInPlace();
+		filterInfo->inChannels = NULL;
+		filterInfo->outChannels = NULL;
+		// Registered before initialize() so a failing plug-in is still released.
+		filterInfos.push_back(filterInfo);
 		vector<wstring> savedChannelNames = currentChannelNames;
 		bool allChannels = filter->getAllChannels();
 		if (allChannels)
@@ -782,6 +852,8 @@ void FilterEngine::addFilters(vector<IFilter*> filters)
 		{
 			filterInfo->inChannelCount = currentChannelNames.size();
 			filterInfo->inChannels = (size_t*)MemoryHelper::alloc(filterInfo->inChannelCount * sizeof(size_t));
+			if (filterInfo->inChannels == NULL)
+				throw bad_alloc();
 
 			size_t c = 0;
 			for (vector<wstring>::iterator it2 = currentChannelNames.begin(); it2 != currentChannelNames.end(); it2++)
@@ -804,6 +876,8 @@ void FilterEngine::addFilters(vector<IFilter*> filters)
 		{
 			filterInfo->outChannelCount = newChannelNames.size();
 			filterInfo->outChannels = (size_t*)MemoryHelper::alloc(filterInfo->outChannelCount * sizeof(size_t));
+			if (filterInfo->outChannels == NULL)
+				throw bad_alloc();
 
 			size_t c = 0;
 			for (vector<wstring>::iterator it2 = newChannelNames.begin(); it2 != newChannelNames.end(); it2++)
@@ -826,8 +900,6 @@ void FilterEngine::addFilters(vector<IFilter*> filters)
 		if (!lastInPlace)
 			swap(lastChannelNames, lastNewChannelNames);
 
-		filterInfos.push_back(filterInfo);
-
 		if (filter->getSelectChannels())
 			currentChannelNames = newChannelNames;
 		else
@@ -835,27 +907,72 @@ void FilterEngine::addFilters(vector<IFilter*> filters)
 	}
 }
 
+void FilterEngine::releaseConfiguration(FilterConfiguration* config)
+{
+	if (config == NULL)
+		return;
+
+	// LockForProcess runs on the engine thread and can fire while a callback is
+	// still inside process(); freeing then would destroy filters and shared
+	// mappings the callback is reading. Defer instead.
+	if (graphReaders.load(std::memory_order_acquire) != 0)
+	{
+		retiredConfigs.push_back(config);
+		return;
+	}
+
+	config->~FilterConfiguration();
+	MemoryHelper::free(config);
+}
+
+void FilterEngine::releaseFilterInfos()
+{
+	for (FilterInfo* info : filterInfos)
+	{
+		if (info->filter != NULL)
+		{
+			info->filter->~IFilter();
+			MemoryHelper::free(info->filter);
+		}
+		if (info->inChannels != NULL)
+			MemoryHelper::free(info->inChannels);
+		if (info->outChannels != NULL)
+			MemoryHelper::free(info->outChannels);
+		MemoryHelper::free(info);
+	}
+	filterInfos.clear();
+}
+
 void FilterEngine::cleanupConfigurations()
 {
+	// Anything deferred by an earlier cleanup is safe to free once no callback
+	// is reading a graph.
+	if (graphReaders.load(std::memory_order_acquire) == 0)
+	{
+		for (FilterConfiguration* retired : retiredConfigs)
+			releaseConfiguration(retired);
+		retiredConfigs.clear();
+	}
+
 	if (currentConfig != NULL)
 	{
-		currentConfig.load(std::memory_order_acquire)->~FilterConfiguration();
-		MemoryHelper::free(currentConfig);
+		FilterConfiguration* config = currentConfig.load(std::memory_order_acquire);
 		currentConfig = NULL;
+		releaseConfiguration(config);
 	}
 
 	if (nextConfig != NULL)
 	{
-		nextConfig.load(std::memory_order_acquire)->~FilterConfiguration();
-		MemoryHelper::free(nextConfig);
+		FilterConfiguration* config = nextConfig.load(std::memory_order_acquire);
 		nextConfig = NULL;
+		releaseConfiguration(config);
 	}
 
 	if (previousConfig != NULL)
 	{
-		previousConfig.load(std::memory_order_acquire)->~FilterConfiguration();
-		MemoryHelper::free(previousConfig);
+		FilterConfiguration* config = previousConfig.load(std::memory_order_acquire);
 		previousConfig = NULL;
+		releaseConfiguration(config);
 	}
 }
 
@@ -907,10 +1024,19 @@ unsigned long __stdcall FilterEngine::notificationThread(void* parameter)
 				// Wait for second event within 10 milliseconds to avoid loading twice
 				WaitForMultipleObjects(1, &notificationHandle, false, 10);
 			}
+			else
+			{
+				// Several watched keys can signal one edit; settle the burst
+				// before rebuilding so a save never rebuilds the chain twice.
+				Sleep(10);
+			}
 
-			HANDLE handles[2] = {engine->shutdownEvent, engine->loadSemaphore};
-			DWORD which = WaitForMultipleObjects(2, handles, false, INFINITE);
-			if (which == WAIT_OBJECT_0)
+			// Wait until the audio thread has finished the previous transition.
+			// No timeout: while no audio flows the transition cannot advance,
+			// and a reload skipped here would lose the user's latest edit. The
+			// transition itself is bounded by its stall budget once audio runs.
+			HANDLE resumeHandles[2] = {engine->shutdownEvent, engine->loadSemaphore};
+			if (WaitForMultipleObjects(2, resumeHandles, false, INFINITE) == WAIT_OBJECT_0)
 			{
 				// Shutdown
 				break;

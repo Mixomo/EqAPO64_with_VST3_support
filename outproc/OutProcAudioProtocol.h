@@ -8,7 +8,7 @@
 #include "OutProcParameterMailbox.h"
 
 constexpr std::uint32_t OUTPROC_AUDIO_MAGIC = 0x4F504147; // OPAG
-constexpr std::uint32_t OUTPROC_AUDIO_VERSION = 6;
+constexpr std::uint32_t OUTPROC_AUDIO_VERSION = 8;
 
 constexpr std::uint32_t OUTPROC_AUDIO_STATUS_OK = 0;
 constexpr std::uint32_t OUTPROC_AUDIO_STATUS_ERROR = 1;
@@ -30,9 +30,17 @@ struct OutProcGuiInfo
 
 constexpr unsigned OUTPROC_AUDIO_SLOTS=4;
 enum : std::uint32_t { SLOT_FREE=0,SLOT_INPUT=1,SLOT_PROCESSING=2,SLOT_OUTPUT=3 };
+// A slot's input carries `status` and `upstreamLatency` when an earlier
+// worker of a chain wrote it (see OutProcAudioHeader::chainGeneration): a
+// failed or warming upstream block makes this block's output an error too, and
+// the plug-in delays of the chain add up in the last worker's pluginLatency.
+// Blocks published by the audio engine itself have status OK and no upstream.
+// `chained` is 1 on blocks an earlier worker wrote. A chained worker whose
+// plug-in fails a block passes its input on unchanged, as an unchained
+// module plays dry, so one broken plug-in does not silence the whole chain.
 struct alignas(64) OutProcAudioSlot {
     std::atomic<std::uint32_t> state{SLOT_FREE};
-    std::uint32_t frames=0,status=0,reserved=0;
+    std::uint32_t frames=0,status=0,upstreamLatency=0,chained=0;
     std::uint64_t sequence=0,streamSample=0,epoch=0;
 };
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free,"IPC requires lock-free atomics");
@@ -71,6 +79,16 @@ struct alignas(64) OutProcAudioHeader
     std::atomic<std::uint64_t> analysisCpu100ns{0};
     EqApoControl::ParameterMailbox parameters;
     std::atomic<std::uint64_t> parameterSequence{0},parameterRejected{0};
+    // Chained transport. Consecutive VST modules of one graph pass each block
+    // from worker to worker, so the audio engine pays the transport delay
+    // once for the whole chain instead of once per module. When this is not
+    // zero, the worker forwards every finished block to the broker session
+    // chainSpace\chainId (the next module) instead of returning it here.
+    // The audio engine writes the name while chainGeneration is zero and then
+    // publishes a new generation, so a worker that reads the same non-zero
+    // generation before and after copying the name has a consistent one.
+    std::atomic<std::uint64_t> chainGeneration{0};
+    wchar_t chainSpace[8]{},chainId[40]{};
 };
 
 inline bool OutProcAudioSampleCount(std::uint32_t channelCount, std::uint32_t frameCount, std::size_t& sampleCount)

@@ -95,6 +95,9 @@ public:
 	InstallState& getSelectedInstallState();
 	std::wstring getPreMixChildGuid();
 	std::wstring getPostMixChildGuid();
+	// The driver's own offload effects, wrapped by the offload slot instances.
+	std::wstring getOffloadPreMixChildGuid();
+	std::wstring getOffloadPostMixChildGuid();
 	void testAPOInstallation();
 
 private:
@@ -114,9 +117,16 @@ private:
 	// used for creating child APO
 	std::wstring preMixChildGuid;
 	std::wstring postMixChildGuid;
+	std::wstring offloadPreMixChildGuid;
+	std::wstring offloadPostMixChildGuid;
 
 	// used for uninstallation
 	std::wstring originalApoGuids[5];
+
+	// An SFX/MFX or SFX/EFX installation made by an older version: a processing
+	// mode list misses modes, or the offload slots do not hold Equalizer APO.
+	// Reported as an upgrade, so the installer's Device Selector fixes it.
+	bool streamSlotsOutdated = false;
 
 	bool input;
 	bool installed;

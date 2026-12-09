@@ -29,6 +29,14 @@
 const GUID EQUALIZERAPO_PRE_MIX_GUID = {0xeacd2258, 0xfcac, 0x4ff4, {0xb3, 0x6d, 0x41, 0x9e, 0x92, 0x4a, 0x6d, 0x79}};
 // {EC1CC9CE-FAED-4822-828A-82A81A6F018F}
 const GUID EQUALIZERAPO_POST_MIX_GUID = {0xec1cc9ce, 0xfaed, 0x4822, {0x82, 0x8a, 0x82, 0xa8, 0x1a, 0x6f, 0x01, 0x8f}};
+// The same pre-mix and post-mix stages in the hardware offload slots (offload
+// stream effect and offload mode effect). Separate classes, so an instance
+// knows it runs on an offloaded stream and wraps the driver's offload effect
+// instead of its regular one.
+// {85462EC8-8FFE-4903-80A9-CD70A2D03ECD}
+const GUID EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID = {0x85462ec8, 0x8ffe, 0x4903, {0x80, 0xa9, 0xcd, 0x70, 0xa2, 0xd0, 0x3e, 0xcd}};
+// {BE39AA76-0064-4199-BF60-F50C80A0CB8A}
+const GUID EQUALIZERAPO_OFFLOAD_POST_MIX_GUID = {0xbe39aa76, 0x0064, 0x4199, {0xbf, 0x60, 0xf5, 0x0c, 0x80, 0xa0, 0xcb, 0x8a}};
 
 #define APP_REGPATH L"HKEY_LOCAL_MACHINE\\SOFTWARE\\EqualizerAPO"
 #define USER_REGPATH L"HKEY_CURRENT_USER\\SOFTWARE\\EqualizerAPO"

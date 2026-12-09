@@ -25,6 +25,8 @@
 #include <thread>
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <set>
 #include "outproc/OutProcControlEndpoint.h"
 #include "outproc/BrokerCatalog.h"
 
@@ -39,6 +41,7 @@ public:
     unsigned getLatencySamples() const noexcept override {return analysisMode ? 0 : audioClient.effectiveLatency();}
     bool isReadyForTransition() const noexcept override {return analysisMode || audioClient.readyForTransition() || (transitionLaunchFailed.load(std::memory_order_acquire) && audioClient.drySettled());}
     unsigned getAnalysisStatus() const noexcept override {return analysisFailed.load(std::memory_order_acquire) ? 1u : 0u;}
+    bool isAnalysisClone() const noexcept override {return analysisMode;}
     double getAnalysisCpuMilliseconds() const noexcept override {
         return analysisMode && sharedHeader ? sharedHeader->analysisCpu100ns.load(std::memory_order_acquire)/10000.0 : 0;
     }
@@ -67,7 +70,35 @@ public:
     bool hasHybridFallenBack() const noexcept {return audioClient.syncFellBack();}
     // Non-RT: the current worker advertises in-callback slot signaling.
     bool workerSupportsHybrid() const noexcept {return sharedHeader && (sharedHeader->asyncTransport & OUTPROC_TRANSPORT_SLOT_SIGNAL)!=0;}
+    // Chained transport (see AsyncAudioClient.h). True when this module can
+    // pass blocks worker to worker with `next`: both buffered, live, with a
+    // broker session of the same format.
+    bool canChainWith(const OutProcVSTPluginFilter& next) const noexcept;
+    // Links consecutive modules of one graph, before the graph plays. Each
+    // module's worker then forwards its blocks to the next one, and only the
+    // last module returns audio, so the chain adds one transport delay.
+    static void linkChain(const std::vector<OutProcVSTPluginFilter*>& modules);
+    bool isChained() const noexcept {return chainPrev.load()!=nullptr || chainNext.load()!=nullptr;}
 private:
+    // Writes the next module's broker session into this module's shared
+    // header, or clears it.
+    void publishChainLink() noexcept;
+    // Control thread: takes this module out of its chain after its worker
+    // failed, linking the modules before and after it directly.
+    void leaveChain() noexcept;
+    // Guards chainPrev/chainNext across modules (link, leave, destroy).
+    static std::mutex& chainTopology() noexcept;
+    // Plug-ins whose worker failed inside a chain, for this audio process
+    // (guarded by chainTopology()); they are not chained again.
+    static std::set<std::wstring>& failedChainPlugins() noexcept;
+    std::wstring chainIdentity() const;
+    // Guards sharedHeader/brokerSession replacement against a neighbour
+    // writing its chain link. Lock order: the earlier module first.
+    std::mutex linkMutex;
+    std::atomic<OutProcVSTPluginFilter*> chainPrev{nullptr},chainNext{nullptr};
+    // This module can no longer feed the next one (its worker failed to
+    // start or was quarantined); the next module then publishes itself.
+    std::atomic<bool> chainFailed{false};
     static void syncWait(void* context,OutProcAudioSlot* slot) noexcept;
     bool hybridLatency=false,hybridActiveLogged=false,hybridFallbackLogged=false;
     std::uint64_t controlStream=0;
@@ -106,6 +137,12 @@ private:
     std::atomic<bool> analysisFailed{false};
     unsigned restartAttempts=0;
     std::uint64_t nativeRecoverySequence=0;
+    // A stream that does not own the module's controls follows the state the
+    // controlling stream's open panel publishes (see followPublishedState).
+    bool followsPanel=false;
+    std::uint64_t followedGeneration=0,followedSequence=0;
+    ULONGLONG nextFollowCheck=0;
+    bool followPublishedState(bool live);
     std::uint64_t sessionEpoch=0;
     void supervise();
     std::wstring guiUserSid;

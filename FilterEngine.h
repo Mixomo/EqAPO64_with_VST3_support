@@ -23,6 +23,7 @@
 #include <atomic>
 #include <vector>
 #include <unordered_set>
+#include <unordered_map>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -58,12 +59,22 @@ public:
 	bool isCapture() const {return capture;}
 	bool isPostMixInstalled() const {return postMixInstalled;}
 	bool isAnalysisMode() const {return analysisMode;}
+    // Analysis only: VST state that is live in the Editor (an open panel) but
+    // not yet saved to the configuration file, keyed by HostId.
+    struct AnalysisVSTState {std::wstring chunkData;std::unordered_map<std::wstring,float> paramMap;};
+    void setAnalysisVSTStates(std::unordered_map<std::wstring,AnalysisVSTState> states) {analysisVSTStates=std::move(states);}
+    const AnalysisVSTState* getAnalysisVSTState(const std::wstring& hostId) const {
+        if(!analysisMode || hostId.empty())return nullptr;
+        const auto found=analysisVSTStates.find(hostId);return found==analysisVSTStates.end()?nullptr:&found->second;
+    }
     bool hasPendingConfiguration() const noexcept {return nextConfig.load(std::memory_order_acquire)!=nullptr;}
     // Configuration loader only; the stream scope outlives current/next graphs.
     // Identifies this audio stream (one APO instance or Voicemeeter bus) to the
     // VST control endpoints: process id in the high 32 bits, random low bits.
     std::uint64_t getControlStream() const noexcept {return controlStream;}
     std::wstring getBrokerInstanceId(const std::wstring& module,const std::wstring& parameters) {
+        // `parameters` is the plug-in identity (library, class, user), not its
+        // preset: a row that switches to another plug-in must get a new worker.
         auto signature=parameters+L"\n"+std::to_wstring(sampleRate)+L":"+std::to_wstring(maxFrameCount);
         for(const auto& channel:currentChannelNames)signature+=L":"+std::to_wstring(channel.size())+L":"+channel;
         return brokerStreamScope.instanceFor(module,signature);
@@ -74,6 +85,10 @@ public:
         return configuration ? configuration->getAnalysisStatus() : 0u;
     }
 	std::wstring getDeviceName() const {return deviceName;}
+    bool hasAnalysisClones() const noexcept {
+        const auto* configuration=currentConfig.load(std::memory_order_acquire);
+        return configuration && configuration->hasAnalysisClones();
+    }
     double getAnalysisCpuMilliseconds() const noexcept {
         const auto* configuration=currentConfig.load(std::memory_order_acquire);
         return configuration ? configuration->getAnalysisCpuMilliseconds() : 0;
@@ -90,6 +105,7 @@ public:
 	mup::ParserX* getParser() {return parser;}
 
 private:
+    std::unordered_map<std::wstring,AnalysisVSTState> analysisVSTStates;
     EqApoBroker::StreamScope brokerStreamScope;
     std::uint64_t controlStream=makeControlStream();
     static std::uint64_t makeControlStream() noexcept {
@@ -99,8 +115,18 @@ private:
         return (std::uint64_t(GetCurrentProcessId())<<32)|low;
     }
     bool independentBrokerGenerations=true;
+    bool brokerScopeAdopted=false;
+    // Device, stage and direction: a new engine for the same place reclaims
+    // the plug-in workers of the engine its closed stream left behind.
+    std::wstring brokerParkingKey() const {
+        if(deviceGuid.empty())return {};
+        return deviceGuid+(preMix?L"|pre":L"|post")+(capture?L"|in":L"|out");
+    }
 	void addFilters(std::vector<IFilter*> filters);
 	void cleanupConfigurations();
+	// Frees a graph, or defers it while the audio callback still reads it.
+	void releaseConfiguration(FilterConfiguration* config);
+	void releaseFilterInfos();
 	static unsigned long __stdcall notificationThread(void* parameter);
 	void resizeBuffers(unsigned frameCount);
 
@@ -141,6 +167,11 @@ private:
 	std::atomic<FilterConfiguration*> currentConfig;
 	std::atomic<FilterConfiguration*> nextConfig;
 	std::atomic<FilterConfiguration*> previousConfig;
+	// Number of process() calls currently inside a graph. Format renegotiation
+	// (LockForProcess) must never free a graph a callback is still reading.
+	std::atomic<unsigned> graphReaders;
+	// Graphs whose last reader has not left yet; reclaimed by a later cleanup.
+	std::vector<FilterConfiguration*> retiredConfigs;
 
 	unsigned transitionCounter;
 	unsigned transitionLength;

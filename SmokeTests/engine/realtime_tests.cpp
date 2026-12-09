@@ -150,6 +150,70 @@ static void testAdaptivePipeline(unsigned rate,unsigned quantum,unsigned callbac
     _aligned_free(memory);
     std::cout<<"PASS adaptive pipeline rate="<<rate<<" quantum="<<quantum<<" callback="<<callback<<" low="<<low<<" final="<<client.effectiveLatency()<<"\n";
 }
+// After a late block raised the timeline, blocks that keep arriving a
+// callback early step it back down to where it started: at a quiet moment
+// when there is one, otherwise after twice the window. Stalls right after each
+// step down make the next one wait longer, so the timeline stops bouncing.
+static void testPipelineRecovery(unsigned rate,unsigned quantum,unsigned callback,bool quiet,bool relapse) {
+    std::size_t bytes=0; check(OutProcAudioSharedMemorySize(2,quantum,bytes),"mapping size");
+    auto* memory=static_cast<unsigned char*>(_aligned_malloc(bytes,64));
+    std::memset(memory,0,bytes);
+    auto* shared=new(memory) OutProcAudioHeader();
+    shared->magic=OUTPROC_AUDIO_MAGIC;shared->version=OUTPROC_AUDIO_VERSION;
+    shared->channelCount=2;shared->maxFrames=quantum;shared->ready=1;
+    OutProcInitializeSlots(shared);
+    EqApoAsync::AudioClient client;client.prepare(2,quantum,rate,4);
+    const std::uint64_t window=rate*2;client.setLowerWindow(window);
+    std::vector<std::vector<double>> in(2,std::vector<double>(callback)),out=in;
+    double* ip[]={in[0].data(),in[1].data()};double* op[]={out[0].data(),out[1].data()};
+    auto serve=[&]() {
+        for(unsigned n=0;n<4;++n) {
+            OutProcAudioSlot* slot=nullptr;
+            for(unsigned i=0;i<4;++i) { auto* q=OutProcSlot(shared,i); if(q->state.load()==SLOT_INPUT && (!slot || q->sequence<slot->sequence)) slot=q; }
+            if(!slot) break;
+            for(unsigned f=0;f<std::size_t(2)*quantum;++f) OutProcSlotOutput(shared,slot)[f]=0.5*OutProcSlotInput(slot)[f];
+            slot->status=OUTPROC_AUDIO_STATUS_OK;slot->state.store(SLOT_OUTPUT);
+        }
+    };
+    const unsigned low=2*quantum-callback,perSecond=rate/callback;
+    const unsigned cycles=perSecond*(relapse ? 120 : 12);
+    std::uint64_t position=0;unsigned stallUntil=0,stalls=0,lowerings=0,raised=0,lastChange=0,loweredAt=0;
+    unsigned previous=low;
+    for(unsigned cycle=0;cycle<cycles;++cycle) {
+        // Quiet stretch 3-4 s after the stall, inside the first window.
+        const bool silent=quiet && cycle>=perSecond*4 && cycle<perSecond*5;
+        for(unsigned c=0;c<2;++c) for(unsigned f=0;f<callback;++f) in[c][f]=silent ? 0.0 : 0.25*std::sin((position+f)*0.003+c*0.1);
+        client.process(op,ip,callback,shared);
+        const unsigned latency=client.effectiveLatency();
+        if(latency!=previous) {
+            if(latency<previous) {++lowerings;loweredAt=cycle;} else ++raised;
+            check(latency>=low && latency<=4*quantum,"timeline stays between start and ceiling");
+            previous=latency;lastChange=cycle;
+        }
+        const bool quietTail=quiet && cycle>=perSecond*4 && cycle<perSecond*5+perSecond/2;
+        if(cycle>lastChange+perSecond/2 && cycle>stallUntil+perSecond/2 && cycle>perSecond && !quietTail) for(unsigned c=0;c<2;++c) for(unsigned f=0;f<callback;++f)
+            check(std::abs(out[c][f]-0.125*std::sin((position+f-latency)*0.003+c*0.1))<1e-10,"recovered timeline alignment");
+        position+=callback;
+        // One stall at 1 s; with relapse, one more right after each step down.
+        const bool stall=cycle==perSecond || (relapse && lowerings && cycle==loweredAt+perSecond/2 && stalls<=lowerings);
+        if(stall){++stalls;stallUntil=cycle+2*quantum/callback+1;continue;}
+        if(cycle<stallUntil)continue;
+        serve();
+    }
+    check(raised>=1,"stall raises the timeline");
+    if(!relapse) {
+        check(client.effectiveLatency()==low && lowerings>=1,"early blocks step the timeline back down");
+        const unsigned limit=perSecond+(quiet ? 3*perSecond+perSecond/2 : 2*2*perSecond+perSecond);
+        check(loweredAt<=limit,"step down waits for the window (quiet moment first)");
+        if(quiet) check(loweredAt>=perSecond*4 && loweredAt<perSecond*5,"quiet moment preferred");
+    } else {
+        // Windows 2 s, 8 s, 32 s, 128 s: few step downs in two minutes.
+        check(lowerings<=4,"relapses back off");
+    }
+    _aligned_free(memory);
+    std::cout<<"PASS pipeline recovery rate="<<rate<<" quantum="<<quantum<<" callback="<<callback<<(quiet?" quiet":"")<<(relapse?" relapse":"")
+        <<" low="<<low<<" raised="<<raised<<" lowered="<<lowerings<<" final="<<client.effectiveLatency()<<'\n';
+}
 // Hybrid zero-latency mode: the wait callback is the worker. While it answers
 // inside the callback, output is the wet signal with no transport delay. A
 // stretch of unanswered waits plays dry and, after syncMissLimit misses,
@@ -241,9 +305,94 @@ static void testHybridOldWorker() {
     check(client.readyForTransition(),"old worker still serves wet audio");
     _aligned_free(memory);std::cout<<"PASS hybrid falls back for a worker without slot signaling\n";
 }
+// Chained transport: the head plays its input on unchanged and its worker
+// forwards each finished block into the tail's mapping; the tail publishes
+// nothing and plays both plug-ins on one transport delay. When the head's
+// worker stops forwarding, the tail publishes its own input again and the
+// chain degrades to the tail's plug-in alone, without non-finite output.
+static void testChain(unsigned rate,unsigned quantum,unsigned headLatency,unsigned tailLatency) {
+    auto makeShared=[&](unsigned char*& memory) {
+        std::size_t bytes=0; check(OutProcAudioSharedMemorySize(2,quantum,bytes),"mapping size");
+        memory=static_cast<unsigned char*>(_aligned_malloc(bytes,64)); std::memset(memory,0,bytes);
+        auto* shared=new(memory) OutProcAudioHeader();
+        shared->magic=OUTPROC_AUDIO_MAGIC;shared->version=OUTPROC_AUDIO_VERSION;shared->channelCount=2;shared->maxFrames=quantum;shared->ready=1;
+        OutProcInitializeSlots(shared);return shared;
+    };
+    unsigned char *headMemory=nullptr,*tailMemory=nullptr;
+    auto* head=makeShared(headMemory);auto* tail=makeShared(tailMemory);
+    EqApoAsync::AudioClient headClient,tailClient;
+    headClient.prepare(2,quantum,rate);headClient.setChainHead(true);
+    tailClient.prepare(2,quantum,rate,4);tailClient.setChainTail(true);
+    std::vector<std::vector<double>> headHistory(2,std::vector<double>(headLatency+1,0)),tailHistory(2,std::vector<double>(tailLatency+1,0));
+    std::uint64_t headPosition=0,tailPosition=0;
+    auto oldest=[](OutProcAudioHeader* shared) {
+        OutProcAudioSlot* slot=nullptr;
+        for(unsigned i=0;i<4;++i) { auto* q=OutProcSlot(shared,i); if(q->state.load()==SLOT_INPUT && (!slot || q->sequence<slot->sequence)) slot=q; }
+        return slot;
+    };
+    // Head worker: process, then hand the block to the tail as its input.
+    auto serveHead=[&]() {
+        while(auto* slot=oldest(head)) {
+            OutProcAudioSlot* next=nullptr;
+            for(unsigned i=0;i<4 && !next;++i) { auto* q=OutProcSlot(tail,i); if(q->state.load()==SLOT_FREE) next=q; }
+            check(next!=nullptr,"tail queue full");
+            for(unsigned f=0;f<quantum;++f,++headPosition) for(unsigned c=0;c<2;++c) {
+                auto& h=headHistory[c];h[headPosition%h.size()]=OutProcSlotInput(slot)[std::size_t(c)*quantum+f];
+                OutProcSlotInput(next)[std::size_t(c)*quantum+f]=headPosition>=headLatency ? 0.5*h[(headPosition-headLatency)%h.size()] : 0;
+            }
+            next->frames=slot->frames;next->sequence=slot->sequence;next->streamSample=slot->streamSample;next->epoch=tail->sessionEpoch.load();
+            next->status=OUTPROC_AUDIO_STATUS_OK;next->upstreamLatency=slot->upstreamLatency+headLatency;
+            next->state.store(SLOT_INPUT);slot->state.store(SLOT_FREE);
+        }
+    };
+    auto serveTail=[&]() {
+        while(auto* slot=oldest(tail)) {
+            for(unsigned f=0;f<quantum;++f,++tailPosition) for(unsigned c=0;c<2;++c) {
+                auto& h=tailHistory[c];h[tailPosition%h.size()]=OutProcSlotInput(slot)[std::size_t(c)*quantum+f];
+                OutProcSlotOutput(tail,slot)[std::size_t(c)*quantum+f]=tailPosition>=tailLatency ? 0.5*h[(tailPosition-tailLatency)%h.size()] : 0;
+            }
+            tail->pluginLatency.store(tailLatency+slot->upstreamLatency);
+            slot->status=OUTPROC_AUDIO_STATUS_OK;slot->state.store(SLOT_OUTPUT);
+        }
+    };
+    std::vector<std::vector<double>> in(2,std::vector<double>(quantum)),mid=in,out=in;
+    double* ip[]={in[0].data(),in[1].data()};double* mp[]={mid[0].data(),mid[1].data()};double* op[]={out[0].data(),out[1].data()};
+    const unsigned second=rate/quantum,cutAt=3*second;
+    std::uint64_t position=0;
+    const auto allocationsBefore=allocations.load();watch=true;
+    for(unsigned cycle=0;cycle<6*second;++cycle) {
+        for(unsigned c=0;c<2;++c) for(unsigned f=0;f<quantum;++f) in[c][f]=0.25*std::sin((position+f)*0.003+c*0.1);
+        const bool cut=cycle>=cutAt;
+        tailClient.setFeedSelf(cut);
+        headClient.process(mp,ip,quantum,head);
+        tailClient.process(op,mp,quantum,tail);
+        for(unsigned c=0;c<2;++c) for(unsigned f=0;f<quantum;++f) {
+            check(mid[c][f]==in[c][f],"chain head plays its input unchanged");
+            check(std::isfinite(out[c][f]),"chain NaN/Inf");
+        }
+        check(headClient.effectiveLatency()==0 && headClient.readyForTransition(),"chain head adds no latency");
+        const bool chained=cycle>second && cycle<cutAt,alone=cycle>cutAt+second;
+        if(chained) check(tailClient.effectiveLatency()==quantum+headLatency+tailLatency,"chain pays one transport delay");
+        if(alone) check(tailClient.effectiveLatency()==quantum+tailLatency,"cut chain keeps the tail's own latency");
+        if(chained || alone) for(unsigned c=0;c<2;++c) for(unsigned f=0;f<quantum;++f) {
+            const auto at=position+f-tailClient.effectiveLatency();
+            const double expected=(chained ? 0.0625 : 0.125)*std::sin(at*0.003+c*0.1);
+            check(std::abs(out[c][f]-expected)<1e-10,chained ? "chained wet alignment" : "self-fed tail alignment");
+        }
+        position+=quantum;
+        if(!cut) serveHead(); else for(unsigned i=0;i<4;++i) OutProcSlot(head,i)->state.store(SLOT_FREE);
+        serveTail();
+    }
+    watch=false;
+    check(allocations==allocationsBefore,"chain steady-state heap allocation");
+    _aligned_free(headMemory);_aligned_free(tailMemory);
+    std::cout<<"PASS chain rate="<<rate<<" quantum="<<quantum<<" head="<<headLatency<<" tail="<<tailLatency<<"\n";
+}
 int main() {
     try {
         testGraphAlignment();
+        for(unsigned rate:{44100u,48000u}) for(unsigned latency:{0u,257u}) testChain(rate,(rate+99)/100,latency,latency);
+        testChain(48000,128,257,0);
         testHybridOldWorker();
         for(unsigned rate:{44100u,48000u,96000u}) for(unsigned latency:{0u,257u}) testHybrid(rate,(rate+99)/100,latency,false);
         testHybrid(48000,480,0,true);
@@ -255,6 +404,8 @@ int main() {
         }
         testAdaptivePipeline(48000,480,240);testAdaptivePipeline(48000,480,120);
         testAdaptivePipeline(48000,512,128);testAdaptivePipeline(44100,448,64);
+        for(bool quiet:{false,true}) {testPipelineRecovery(48000,480,480,quiet,false);testPipelineRecovery(48000,480,240,quiet,false);}
+        testPipelineRecovery(44100,441,441,false,true);testPipelineRecovery(48000,512,128,false,true);
         for(unsigned rate:{44100u,48000u,96000u}) for(unsigned channels:{1u,2u,6u,8u})
             for(unsigned quantum:{32u,64u,128u,256u,480u,512u,960u}) for(unsigned latency:{0u,257u}) testTimeline(channels,rate,quantum,latency);
         std::cout<<"PASS all realtime timeline contracts\n"; return 0;

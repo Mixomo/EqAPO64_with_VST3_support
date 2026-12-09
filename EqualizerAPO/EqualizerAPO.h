@@ -68,6 +68,8 @@ public:
 	static long instCount;
 	static const CRegAPOProperties<1> regPostMixProperties;
 	static const CRegAPOProperties<1> regPreMixProperties;
+	static const CRegAPOProperties<1> regOffloadPostMixProperties;
+	static const CRegAPOProperties<1> regOffloadPreMixProperties;
 
 private:
 	long refCount;

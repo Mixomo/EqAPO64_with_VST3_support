@@ -30,6 +30,7 @@
 
 #include "Editor/helpers/DisableWheelFilter.h"
 #include "DeviceAPOInfo.h"
+#include "FilterEngine.h"
 #include "IFilterGUI.h"
 #include "IFilterGUIFactory.h"
 
@@ -95,10 +96,12 @@ public:
 	void savePreferences();
 	void setScrollOffsets(int x, int y);
 
-	void updateAnalysis();
+	void updateAnalysis(bool live = false);
     bool flushPendingEdits();
     // Serializes live external state (open VST panels) into the row text.
     bool commitPendingStates();
+    // Live state of rows with an open VST panel, for the analysis.
+    void collectLiveStates(std::unordered_map<std::wstring, FilterEngine::AnalysisVSTState>& states) const;
     bool ensureUniqueHostIds();
 
 signals:

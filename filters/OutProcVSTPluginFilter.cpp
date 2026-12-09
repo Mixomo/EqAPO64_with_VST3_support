@@ -64,6 +64,13 @@ OutProcVSTPluginFilter::~OutProcVSTPluginFilter()
 {
 	stopping.store(true);
     if(supervisor.joinable()) supervisor.join();
+    // Graphs are destroyed after their last callback. The earlier module's
+    // worker returns its blocks again (to nobody) once its link is cleared.
+    {
+        std::lock_guard<std::mutex> topology(chainTopology());
+        if(auto* prev=chainPrev.exchange(nullptr)) {prev->chainNext.store(nullptr);prev->publishChainLink();}
+        if(auto* next=chainNext.exchange(nullptr)) next->chainPrev.store(nullptr);
+    }
 	closeHost();
 	if (!configFilePath.empty())
 		DeleteFileW(configFilePath.c_str());
@@ -133,7 +140,15 @@ vector<wstring> OutProcVSTPluginFilter::initialize(float sampleRate, unsigned ma
         // may already own this module's controls; then this one runs the
         // plug-in on its own with the saved state instead of taking them over.
         if(endpoint->create(hostId,guiUserSid,EqApoControl::controlIdentity(vstConfig.libraryPath,vstConfig.classUID,vstConfig.vst3ClassIndex),sampleRate,channelCount,false,controlStream))controlEndpoint=std::move(endpoint);
-        else if(controlStream)TraceF(L"OutProcVSTPlugin: controls of %s are owned by another audio stream; processing with the saved state",vstConfig.libraryPath.c_str());
+        else if(controlStream) {
+            // An open panel commits its edits to the configuration only when
+            // it closes or hides. Start from what it is playing now, and keep
+            // following it, instead of the older saved state.
+            followsPanel=true;
+            const bool adopted=followPublishedState(false);
+            TraceF(L"OutProcVSTPlugin: controls of %s are owned by another audio stream; processing with %s",vstConfig.libraryPath.c_str(),
+                adopted?L"the state its open panel published":L"the saved state");
+        }
     }
     transitionLaunchFailed.store(!startHost(),std::memory_order_release);
     if(analysisMode && sharedHeader && processHandle) {
@@ -172,6 +187,12 @@ void OutProcVSTPluginFilter::process(double** output, double** input, unsigned f
 {
     if(analysisMode) { processAnalysis(output,input,frameCount); return; }
     if(controlEndpoint)controlEndpoint->publishMonitorInput(input,frameCount);
+    // A chained module is fed by the previous module's worker until that
+    // module fails; then it publishes its own input (the chain's dry input).
+    {
+        auto* prev=chainPrev.load(std::memory_order_acquire);
+        audioClient.setFeedSelf(!prev || prev->chainFailed.load(std::memory_order_acquire));
+    }
     unsigned expected=0;
     if(realtimeGate.compare_exchange_strong(expected,1,std::memory_order_acquire)) {
         const auto before=sharedHeader ? sharedHeader->produced.load(std::memory_order_relaxed) : 0;
@@ -230,14 +251,115 @@ void OutProcVSTPluginFilter::closeHost()
 
 bool OutProcVSTPluginFilter::startHost()
 {
-	closeHost();
+    bool started=false;
+    {
+        std::lock_guard<std::mutex> lock(linkMutex);
+        closeHost();
+        if(brokerMode)started=startBrokerHost();
+        else if(namedHostMode)started=startNamedHostSession();
+        else started=startInheritedHost();
+    }
+    chainFailed.store(!started,std::memory_order_release);
+    // A restarted module has a new broker session: tell its worker where the
+    // next module is, and the previous module's worker where this one is.
+    std::lock_guard<std::mutex> topology(chainTopology());
+    if(chainNext.load())publishChainLink();
+    if(auto* prev=chainPrev.load())prev->publishChainLink();
+    return started;
+}
 
-    if(brokerMode)return startBrokerHost();
+std::mutex& OutProcVSTPluginFilter::chainTopology() noexcept
+{
+    static std::mutex topology;
+    return topology;
+}
 
-	if (namedHostMode)
-		return startNamedHostSession();
+std::set<std::wstring>& OutProcVSTPluginFilter::failedChainPlugins() noexcept
+{
+    static std::set<std::wstring> failed;
+    return failed;
+}
 
-	return startInheritedHost();
+std::wstring OutProcVSTPluginFilter::chainIdentity() const
+{
+    return vstConfig.libraryPath+L"|"+vstConfig.classUID+L"|"+std::to_wstring(vstConfig.vst3ClassIndex);
+}
+
+void OutProcVSTPluginFilter::leaveChain() noexcept
+{
+    std::lock_guard<std::mutex> topology(chainTopology());
+    auto* prev=chainPrev.exchange(nullptr);
+    auto* next=chainNext.exchange(nullptr);
+    if(!prev && !next)return;
+    // Later graphs (every new audio stream builds one) keep this plug-in
+    // out of their chains instead of losing the chain until it fails again.
+    failedChainPlugins().insert(chainIdentity());
+    if(prev)prev->chainNext.store(next);
+    if(next)next->chainPrev.store(prev);
+    // This module returns its own audio again, on its own transport.
+    audioClient.setChainHead(false);
+    audioClient.setChainTail(false);
+    // An earlier module that was only passing blocks on now ends the chain,
+    // so it returns the chain's audio itself. A next module without an
+    // earlier one publishes its own input (see process()).
+    if(prev && !next)prev->audioClient.setChainHead(false);
+    publishChainLink();
+    if(prev)prev->publishChainLink();
+    LogF(L"OutProcVSTPlugin: %s left its VST chain after its worker failed; the modules around it are linked directly",vstConfig.libraryPath.c_str());
+}
+
+bool OutProcVSTPluginFilter::canChainWith(const OutProcVSTPluginFilter& next) const noexcept
+{
+    // Zero latency (hybrid) modules wait for their own worker inside the
+    // callback and stay on their own; analysis clones process synchronously.
+    // A plug-in whose worker already failed in a chain stays on its own.
+    {
+        std::lock_guard<std::mutex> topology(chainTopology());
+        const auto& failed=failedChainPlugins();
+        if(failed.count(chainIdentity()) || failed.count(next.chainIdentity()))return false;
+    }
+    return brokerMode && next.brokerMode && !analysisMode && !next.analysisMode
+        && !hybridLatency && !next.hybridLatency
+        && !transitionLaunchFailed.load() && !next.transitionLaunchFailed.load()
+        && sharedHeader && next.sharedHeader
+        && channelCount==next.channelCount && maxFrameCount==next.maxFrameCount && sampleRate==next.sampleRate;
+}
+
+void OutProcVSTPluginFilter::linkChain(const std::vector<OutProcVSTPluginFilter*>& modules)
+{
+    const auto count=modules.size();
+    if(count<2)return;
+    std::lock_guard<std::mutex> topology(chainTopology());
+    for(std::size_t i=0;i<count;++i) {
+        auto* module=modules[i];
+        module->chainPrev.store(i ? modules[i-1] : nullptr);
+        module->chainNext.store(i+1<count ? modules[i+1] : nullptr);
+        module->audioClient.setChainHead(i+1<count);
+        module->audioClient.setChainTail(i>0);
+    }
+    // The tail's workers run one after the other within one deadline. A slow
+    // chain may raise its pipeline up to what the modules add unchained.
+    auto* tail=modules.back();
+    tail->audioClient.prepare(tail->channelCount,tail->maxFrameCount,static_cast<unsigned>(tail->sampleRate),unsigned(2*count));
+    for(std::size_t i=0;i+1<count;++i)modules[i]->publishChainLink();
+    LogFStatic(L"OutProcVSTPlugin: %u consecutive VST modules share one transport (%u frames per block)",unsigned(count),tail->maxFrameCount);
+}
+
+void OutProcVSTPluginFilter::publishChainLink() noexcept
+{
+    std::lock_guard<std::mutex> own(linkMutex);
+    if(!sharedHeader)return;
+    sharedHeader->chainGeneration.store(0,std::memory_order_release);
+    auto* next=chainNext.load();
+    if(!next)return;
+    std::lock_guard<std::mutex> other(next->linkMutex);
+    if(!next->brokerSession || next->brokerSession->space.size()>=_countof(sharedHeader->chainSpace)
+        || next->brokerSession->id.size()>=_countof(sharedHeader->chainId))return;
+    wcscpy_s(sharedHeader->chainSpace,next->brokerSession->space.c_str());
+    wcscpy_s(sharedHeader->chainId,next->brokerSession->id.c_str());
+    // Each broker session has its own generation, so a worker notices a
+    // restarted next module even though the link is written in place.
+    sharedHeader->chainGeneration.store(next->sessionEpoch ? next->sessionEpoch : 1,std::memory_order_release);
 }
 
 bool OutProcVSTPluginFilter::startBrokerHost(){
@@ -599,6 +721,52 @@ bool OutProcVSTPluginFilter::publishParameter(std::uint64_t generation,std::uint
     sessionReaders.fetch_sub(1);parameterWriter.clear(std::memory_order_release);return accepted;
 }
 
+// Control thread only (initialize before the worker starts, then the
+// supervisor). Several audio streams can run the same configuration line; only
+// one owns the module's controls and its native panel. The panel edits that
+// stream's plug-in directly and publishes complete checkpoints, but commits
+// them to the configuration only when it closes or hides. Without this, a
+// second capture stream of the same microphone (a call app next to a
+// recorder) would keep the older saved settings, for example a channel strip
+// without the gain reduction the user just dialed in.
+bool OutProcVSTPluginFilter::followPublishedState(bool live) {
+    if(hostId.empty() || guiUserSid.empty())return false;
+    const auto identity=EqApoControl::controlIdentity(vstConfig.libraryPath,vstConfig.classUID,vstConfig.vst3ClassIndex);
+    auto generation=followedGeneration,sequence=followedSequence;std::wstring path;
+    if(!EqApoControl::readPublishedNativeState(hostId,guiUserSid,identity,generation,sequence,path))return false;
+    OutProcVSTConfig published;
+    if(!OutProcReadVSTConfig(path,published)
+        || EqApoControl::controlIdentity(published.libraryPath,published.classUID,published.vst3ClassIndex)!=identity)return false;
+    if(!live) {
+        // The worker has not started: it loads this state.
+        vstConfig.chunkData=std::move(published.chunkData);vstConfig.paramMap=std::move(published.paramMap);
+        followedGeneration=generation;followedSequence=sequence;return true;
+    }
+    const auto diagnostics=getDiagnostics();
+    if(!diagnostics.available)return false;
+    // The worker already plays the previous state; send it the parameters
+    // that changed. publishParameter records each accepted one for recovery.
+    std::vector<std::pair<std::uint32_t,float>> changed;
+    if(parameterWriter.test_and_set(std::memory_order_acquire))return false;
+    for(const auto& entry:published.paramMap) {
+        const auto& key=entry.first;
+        if(key.size()<2 || key[0]!=L'#' || key.find_first_not_of(L"0123456789",1)!=std::wstring::npos || key.size()>11)continue;
+        const auto current=vstConfig.paramMap.find(key);
+        if(current==vstConfig.paramMap.end() || std::fabs(current->second-entry.second)>1e-6f)
+            changed.emplace_back(static_cast<std::uint32_t>(std::wcstoul(key.c_str()+1,nullptr,10)),entry.second);
+    }
+    parameterWriter.clear(std::memory_order_release);
+    bool all=true;
+    for(const auto& parameter:changed)
+        all &= publishParameter(diagnostics.parameterGeneration,parameter.first,parameter.second,0);
+    // A full mailbox leaves the rest for the next check.
+    if(!all || parameterWriter.test_and_set(std::memory_order_acquire))return false;
+    vstConfig.chunkData=std::move(published.chunkData);vstConfig.paramMap=std::move(published.paramMap);
+    followedGeneration=generation;followedSequence=sequence;
+    parameterWriter.clear(std::memory_order_release);
+    return true;
+}
+
 void OutProcVSTPluginFilter::supervise() {
     std::uint64_t lastHeartbeat=0; unsigned stalled=0;
     while(!stopping.load(std::memory_order_acquire)) {
@@ -633,6 +801,10 @@ void OutProcVSTPluginFilter::supervise() {
                 }
             }
         }
+        if(followsPanel && GetTickCount64()>=nextFollowCheck) {
+            nextFollowCheck=GetTickCount64()+250;
+            followPublishedState(true);
+        }
         if(brokerSession && !processHandle){
             const auto pid=brokerSession->metadata->workerPid.load(std::memory_order_acquire);
             if(pid){
@@ -659,6 +831,12 @@ void OutProcVSTPluginFilter::supervise() {
         // Require pending work before treating missing progress as a stall.
         stalled=pendingAudio && heartbeat==lastHeartbeat ? stalled+1 : 0; lastHeartbeat=heartbeat;
         const bool exited=!namedHostMode && processHandle && WaitForSingleObject(processHandle,0)==WAIT_OBJECT_0;
+        // A failed worker would drop every block the chain passes through
+        // it: link its neighbours directly and continue on its own transport.
+        // A whole chain waits on it, so leave after 0.5 s instead of 5 s,
+        // once the worker has started servicing blocks (a plug-in still
+        // loading has no heartbeat yet and is not a failure).
+        if((exited || (stalled>=10 && heartbeat!=0)) && isChained())leaveChain();
         if((exited || stalled>=100) && !namedHostMode && restartAttempts<3) {
             mappingChanging.store(true);
             // Let admitted readers finish without excluding the callback.
@@ -677,6 +855,7 @@ void OutProcVSTPluginFilter::supervise() {
         if((exited || stalled>=100) && restartAttempts>=3 && sharedHeader) {
             sharedHeader->ready.store(0,std::memory_order_release);
             sharedHeader->lastError.store(4,std::memory_order_release); // failed retry budget, quarantine
+            chainFailed.store(true,std::memory_order_release);
         }
     }
 }

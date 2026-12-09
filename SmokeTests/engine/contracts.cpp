@@ -86,6 +86,7 @@ class GraphDelayFixture final:public IFilter {
     unsigned delay;std::uint64_t position=0;double history[2][258]{};
 public:
     explicit GraphDelayFixture(unsigned delay):delay(delay){}
+    void setDelay(unsigned value) noexcept {delay=value;}
     unsigned getLatencySamples() const noexcept override{return delay;}
     std::vector<std::wstring> initialize(float,unsigned,std::vector<std::wstring> names) override{return names;}
     void process(double** output,double** input,unsigned frames) override {
@@ -99,9 +100,10 @@ static void graphTransitionTest() {
     const std::wstring path=L"R:/Temp/eqapo-graph-contract-"+std::to_wstring(GetCurrentProcessId())+L".txt";
     {std::ofstream empty(path);}
     FilterEngine engine;engine.initialize(48000,2,2,2,3,480,path);
+    GraphDelayFixture* lastFixture=nullptr;
     auto makeGraph=[&](unsigned delay) {
         auto* info=static_cast<FilterInfo*>(MemoryHelper::alloc(sizeof(FilterInfo)));
-        info->filter=new(MemoryHelper::alloc(sizeof(GraphDelayFixture)))GraphDelayFixture(delay);
+        info->filter=lastFixture=new(MemoryHelper::alloc(sizeof(GraphDelayFixture)))GraphDelayFixture(delay);
         info->inPlace=false;info->inChannelCount=info->outChannelCount=2;
         info->inChannels=static_cast<size_t*>(MemoryHelper::alloc(2*sizeof(size_t)));
         info->outChannels=static_cast<size_t*>(MemoryHelper::alloc(2*sizeof(size_t)));
@@ -138,6 +140,20 @@ static void graphTransitionTest() {
         position+=480;
     }
     check(promoted && afterPromotion>100,"second graph transition must finish");
+    // A filter whose latency goes down while its graph plays alone (a
+    // buffered plug-in stepping its transport back down): the graph follows
+    // it after one crossfade instead of keeping the old delay.
+    GraphDelayFixture* stepping=nullptr;
+    auto steppingGraph=[&]{auto graph=makeGraph(257);stepping=lastFixture;return graph;}();
+    for(unsigned block=0;block<60;++block) {
+        for(unsigned f=0;f<480;++f)input[0][f]=input[1][f]=std::sin((position+f)*0.013);
+        if(block==20)stepping->setDelay(0);
+        steppingGraph->read(ip,480);steppingGraph->process(480);steppingGraph->write(op,480);
+        const unsigned expected=block<20 ? 257 : 0;
+        if((block>=5 && block<20) || block>=24)for(unsigned f=0;f<480;++f)
+            check(std::abs(output[0][f]-std::sin((position+f-expected)*0.013))<1e-12,"graph follows a filter latency step down");
+        position+=480;
+    }
     DeleteFileW(path.c_str());std::cout<<"PASS actual FilterConfiguration crossfade / 257-sample alignment / warmup / latency release\n";
 }
 static void builtinTransportTest() {

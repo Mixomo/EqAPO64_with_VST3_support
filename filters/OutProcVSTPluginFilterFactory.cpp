@@ -94,6 +94,13 @@ vector<IFilter*> OutProcVSTPluginFilterFactory::createFilter(const wstring& conf
 			}
 		}
 
+		if (!libPath.empty() && engine)
+			if (const auto* live = engine->getAnalysisVSTState(hostId))
+			{
+				chunkData = live->chunkData;
+				paramMap = live->paramMap;
+			}
+
 		if (!libPath.empty())
 		{
 			TraceF(L"Adding out-of-process VST plugin %s", libPath.c_str());

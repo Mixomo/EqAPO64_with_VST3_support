@@ -24,7 +24,9 @@ struct Node{
     std::unique_ptr<EqApoBroker::Owner> audio;
     EqApoAsync::AudioClient client;
     HANDLE process=nullptr;HWND window=nullptr;
-    ~Node(){if(audio)SetEvent(audio->shutdown);if(process){if(WaitForSingleObject(process,8000)!=WAIT_OBJECT_0){TerminateProcess(process,99);WaitForSingleObject(process,2000);}CloseHandle(process);}}
+    // A retired worker stays loaded for 60 s so a resumed stream can reclaim
+    // it; the checkpoints are read before this, so end it without waiting.
+    ~Node(){if(audio)SetEvent(audio->shutdown);if(process){if(WaitForSingleObject(process,500)!=WAIT_OBJECT_0){TerminateProcess(process,99);WaitForSingleObject(process,2000);}CloseHandle(process);}}
 };
 int wmain(int argc,wchar_t** argv){
     if(argc!=7)return 2;

@@ -443,4 +443,41 @@ inline NativeViewSnapshot nativeViewControl(const std::wstring& session,std::uin
     return result;
 }
 
+// Read-only view of the newest complete state the controlling stream's native
+// panel published. A stream that does not own the controls (another capture
+// stream of the same microphone, for example a call app next to a recorder)
+// uses it instead of the saved configuration, which an open panel commits
+// only when it closes or hides. `sequence` is the last one taken; it returns
+// true only for a newer checkpoint. Control thread only.
+inline bool readPublishedNativeState(const std::wstring& session,const std::wstring& guiSid,std::uint64_t identity,
+    std::uint64_t& generation,std::uint64_t& sequence,std::wstring& path) {
+    if(!validSessionId(session))return false;
+    const auto user=canonicalSid(guiSid);if(user.empty())return false;
+    for(const auto* space:{L"Global\\",L"Local\\"}) {
+        const auto prefix=std::wstring(space)+L"EqApoControl_"+session+L"_"+user;
+        HANDLE current=OpenFileMappingW(FILE_MAP_READ,FALSE,(prefix+L"_Current").c_str());if(!current)continue;
+        const auto* index=static_cast<const ControlIndex*>(MapViewOfFile(current,FILE_MAP_READ,0,0,sizeof(ControlIndex)));
+        std::uint64_t active=0;
+        if(index && index->magic.load()==controlMagic && index->version==ControlIndex::protocolVersion && index->identity==identity)
+            active=index->generation.load(std::memory_order_acquire);
+        if(index)UnmapViewOfFile(index);CloseHandle(current);
+        if(!active)return false;
+        HANDLE handle=OpenFileMappingW(FILE_MAP_READ,FALSE,(prefix+L"_"+std::to_wstring(active)+L"_View").c_str());if(!handle)return false;
+        const auto* view=static_cast<const NativeViewChannel*>(MapViewOfFile(handle,FILE_MAP_READ,0,0,sizeof(NativeViewChannel)));
+        bool found=false;
+        if(view && view->magic==NativeViewChannel::magicValue && view->version==NativeViewChannel::protocolVersion
+            && view->generation==active && view->identity==identity) {
+            const auto next=view->snapshotSequence.load(std::memory_order_acquire);
+            if(next && (active!=generation || next!=sequence) && !view->snapshotError.load() && !view->snapshotPath[1023]) {
+                std::wstring candidate=view->snapshotPath;
+                if(!candidate.empty() && next==view->snapshotSequence.load(std::memory_order_acquire)) {
+                    path=std::move(candidate);generation=active;sequence=next;found=true;
+                }
+            }
+        }
+        if(view)UnmapViewOfFile(view);CloseHandle(handle);return found;
+    }
+    return false;
+}
+
 }

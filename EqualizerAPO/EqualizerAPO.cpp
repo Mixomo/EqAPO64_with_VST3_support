@@ -37,6 +37,12 @@ const CRegAPOProperties<1> EqualizerAPO::regPostMixProperties(
 const CRegAPOProperties<1> EqualizerAPO::regPreMixProperties(
 	EQUALIZERAPO_PRE_MIX_GUID, L"EqualizerAPO", L"Copyright (C) 2015", 1, 0, __uuidof(IAudioProcessingObject),
 	(APO_FLAG)(APO_FLAG_FRAMESPERSECOND_MUST_MATCH | APO_FLAG_BITSPERSAMPLE_MUST_MATCH | APO_FLAG_INPLACE));
+const CRegAPOProperties<1> EqualizerAPO::regOffloadPostMixProperties(
+	EQUALIZERAPO_OFFLOAD_POST_MIX_GUID, L"EqualizerAPO", L"Copyright (C) 2015", 1, 0, __uuidof(IAudioProcessingObject),
+	(APO_FLAG)(APO_FLAG_FRAMESPERSECOND_MUST_MATCH | APO_FLAG_BITSPERSAMPLE_MUST_MATCH | APO_FLAG_INPLACE));
+const CRegAPOProperties<1> EqualizerAPO::regOffloadPreMixProperties(
+	EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID, L"EqualizerAPO", L"Copyright (C) 2015", 1, 0, __uuidof(IAudioProcessingObject),
+	(APO_FLAG)(APO_FLAG_FRAMESPERSECOND_MUST_MATCH | APO_FLAG_BITSPERSAMPLE_MUST_MATCH | APO_FLAG_INPLACE));
 
 EqualizerAPO::EqualizerAPO(IUnknown* pUnkOuter)
 	: CBaseAudioProcessingObject(regPostMixProperties)
@@ -118,7 +124,11 @@ HRESULT EqualizerAPO::Initialize(UINT32 cbDataSize, BYTE* pbyData)
 	{
 		LogF(L"Could not convert apo guid to guid string");
 	}
-	engine.setPreMix((apoGuid == EQUALIZERAPO_PRE_MIX_GUID) != 0);
+	const bool preMix = apoGuid == EQUALIZERAPO_PRE_MIX_GUID || apoGuid == EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID;
+	// In an offload slot the instance wraps the driver's offload effect, never
+	// its regular stream or mode effect.
+	const bool offload = apoGuid == EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID || apoGuid == EQUALIZERAPO_OFFLOAD_POST_MIX_GUID;
+	engine.setPreMix(preMix);
 
 	PROPVARIANT var;
 	PropVariantInit(&var);
@@ -154,7 +164,9 @@ HRESULT EqualizerAPO::Initialize(UINT32 cbDataSize, BYTE* pbyData)
 		{
 			engine.setDeviceInfo(apoInfo.isInput(), apoInfo.getCurrentInstallState().installPostMix, apoInfo.getDeviceName(), apoInfo.getConnectionName(), apoInfo.getDeviceGuid(), apoInfo.getDeviceString());
 
-			if (apoGuid == EQUALIZERAPO_PRE_MIX_GUID)
+			if (offload)
+				childApoGuid = preMix ? apoInfo.getOffloadPreMixChildGuid() : apoInfo.getOffloadPostMixChildGuid();
+			else if (preMix)
 				childApoGuid = apoInfo.getPreMixChildGuid();
 			else
 				childApoGuid = apoInfo.getPostMixChildGuid();
@@ -419,7 +431,8 @@ void EqualizerAPO::resetChild()
 
 void EqualizerAPO::sendMessage(std::wstring& deviceTestPipeName, const std::wstring& deviceGuid, GUID apoGuid, const std::string& phase)
 {
-	string message = "{\"deviceGuid\":\"" + StringHelper::toString(deviceGuid, CP_UTF8) + "\", \"stage\":\"" + (apoGuid == EQUALIZERAPO_PRE_MIX_GUID ? "PreMix" : "PostMix") + "\", \"phase\":\"" + phase + "\"}";
+	string message = "{\"deviceGuid\":\"" + StringHelper::toString(deviceGuid, CP_UTF8) + "\", \"stage\":\"" + (apoGuid == EQUALIZERAPO_PRE_MIX_GUID ? "PreMix" : apoGuid == EQUALIZERAPO_POST_MIX_GUID ? "PostMix"
+		: apoGuid == EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID ? "OffloadPreMix" : "OffloadPostMix") + "\", \"phase\":\"" + phase + "\"}";
 
 	HANDLE pipe = CreateFileW((L"\\\\.\\pipe\\" + deviceTestPipeName).c_str(), GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
 	if (pipe == INVALID_HANDLE_VALUE)

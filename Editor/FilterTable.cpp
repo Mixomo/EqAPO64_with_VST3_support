@@ -222,6 +222,7 @@ void FilterTable::updateGuis()
 
 			connect(gui, SIGNAL(updateModel()), this, SLOT(updateModel()));
 			connect(gui, SIGNAL(updateChannels()), this, SLOT(updateChannels()));
+			connect(gui, &IFilterGUI::liveStateChanged, this, [this]() { updateAnalysis(true); });
 		}
 
 		const int rowHeight = rowWidget->minimumSizeHint().height();
@@ -651,6 +652,14 @@ bool FilterTable::commitPendingStates()
     return committed;
 }
 
+void FilterTable::collectLiveStates(std::unordered_map<std::wstring, FilterEngine::AnalysisVSTState>& states) const
+{
+    for(const Item* item:items) {
+        std::wstring hostId;FilterEngine::AnalysisVSTState state;
+        if(item->gui && item->gui->getLiveState(hostId,state.chunkData,state.paramMap))states[hostId]=std::move(state);
+    }
+}
+
 bool FilterTable::flushPendingEdits()
 {
     for(Item* item:items)
@@ -761,10 +770,10 @@ void FilterTable::setScrollOffsets(int x, int y)
 	presetScrollY = y;
 }
 
-void FilterTable::updateAnalysis()
+void FilterTable::updateAnalysis(bool live)
 {
 	if (isVisible())
-		mainWindow->startAnalysis();
+		mainWindow->startAnalysis(live);
 }
 
 void FilterTable::mousePressEvent(QMouseEvent* event)

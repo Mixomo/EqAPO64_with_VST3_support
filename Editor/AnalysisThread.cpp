@@ -18,6 +18,8 @@
 */
 
 #include <QElapsedTimer>
+#include <cmath>
+#include <vector>
 
 #include "FilterEngine.h"
 #include "AnalysisThread.h"
@@ -62,7 +64,8 @@ AnalysisThread::~AnalysisThread()
     }
 }
 
-void AnalysisThread::setParameters(shared_ptr<AbstractAPOInfo> device, int channelMask, int channelIndex, QString configPath, int frameCount)
+void AnalysisThread::setParameters(shared_ptr<AbstractAPOInfo> device, int channelMask, int channelIndex, QString configPath, int frameCount,
+	std::unordered_map<std::wstring, FilterEngine::AnalysisVSTState> vstStates, bool live)
 {
 	QMutexLocker mutexLocker(&mutex);
 	this->device = device;
@@ -70,6 +73,8 @@ void AnalysisThread::setParameters(shared_ptr<AbstractAPOInfo> device, int chann
 	this->channelIndex = channelIndex;
 	this->configPath = configPath;
 	this->frameCount = frameCount;
+	this->vstStates = std::move(vstStates);
+    pendingLive.store(live,std::memory_order_release);
     requestRevision.fetch_add(1,std::memory_order_release);
 
 	condition.wakeAll();
@@ -144,6 +149,7 @@ void AnalysisThread::run()
 		QString configPath = this->configPath;
 		int frameCount = this->frameCount;
 		this->frameCount = 0;
+		auto vstStates = this->vstStates;
         const auto revision=requestRevision.load(std::memory_order_acquire);
 		mutex.unlock();
 
@@ -179,6 +185,7 @@ void AnalysisThread::run()
         channelIndex=(std::max)(0,(std::min)(channelIndex,int(channelCount)-1));
         if(frameCount<=0)continue;
         const int processQuantum=(std::min)(frameCount,960);
+        engine.setAnalysisVSTStates(std::move(vstStates));
 		engine.initialize(sampleRate, channelCount, channelCount, channelCount, channelMask, processQuantum, configPath.toStdWString());
 		double initializationTime = (timer.nsecsElapsed() - startTime) / 1e6;
 
@@ -224,71 +231,114 @@ memset(buf,0,frameCount*channelCount*sizeof(double));
 		unsigned processedFrames = 0;
         unsigned analysisStatus=0;bool cancelled=false;
         const double ownerCpuBefore=analysisOwnerCpuMilliseconds(),hostCpuBefore=engine.getAnalysisCpuMilliseconds();
-		// stop searching for startFrame after 10 seconds of audio data
-		while (processedFrames < 10 * sampleRate)
-		{
-			qint64 startTime = timer.nsecsElapsed();
-            for(int offset=0;offset<frameCount;offset+=processQuantum) {
-                if(quit.load(std::memory_order_acquire) || requestRevision.load(std::memory_order_acquire)!=revision) {cancelled=true;break;}
-                const int count=(std::min)(processQuantum,frameCount-offset);
-                engine.process(buf2+size_t(offset)*channelCount,buf+size_t(offset)*channelCount,count);
-                analysisStatus=engine.getAnalysisStatus();
-                if(analysisStatus)break;
-                if(timer.elapsed()>10000) {analysisStatus=2;break;}
+        // One impulse measurement into timeData/freqData. Returns false when
+        // cancelled or failed (analysisStatus).
+        // A newer live request lets this measurement finish (it is shown);
+        // any other newer request cancels it.
+        auto superseded=[&]() {
+            return quit.load(std::memory_order_acquire)
+                || (requestRevision.load(std::memory_order_acquire)!=revision && !pendingLive.load(std::memory_order_acquire));
+        };
+        auto measure=[&]()->bool {
+            latency=0;startFrame=-1;
+            memset(buf,0,frameCount*channelCount*sizeof(double));
+            for (unsigned i = 0; i < channelCount; i++)
+                buf[i] = 1.0f;
+            unsigned measuredFrames=0;
+		    // stop searching for startFrame after 10 seconds of audio data
+		    while (measuredFrames < 10 * sampleRate)
+		    {
+			    qint64 startTime = timer.nsecsElapsed();
+                for(int offset=0;offset<frameCount;offset+=processQuantum) {
+                    if(superseded()) {cancelled=true;break;}
+                    const int count=(std::min)(processQuantum,frameCount-offset);
+                    engine.process(buf2+size_t(offset)*channelCount,buf+size_t(offset)*channelCount,count);
+                    analysisStatus=engine.getAnalysisStatus();
+                    if(analysisStatus)break;
+                    if(timer.elapsed()>10000) {analysisStatus=2;break;}
+                }
+			    processingTime += (timer.nsecsElapsed() - startTime) / 1e6;
+			    processedFrames += frameCount;measuredFrames += frameCount;
+                if(analysisStatus || cancelled)return false;
+
+			    if (startFrame != -1)
+			    {
+				    for (int i = 0; i < startFrame; i++)
+					    timeData[frameCount - startFrame + i] = buf2[i * channelCount + channelIndex];
+				    break;
+			    }
+
+			    for (int i = 0; i < frameCount; i++)
+			    {
+				    double s = buf2[i * channelCount + channelIndex];
+				    if (abs(s) > 1e-5f)
+				    {
+					    startFrame = i;
+					    break;
+				    }
+			    }
+
+			    if (startFrame != -1)
+			    {
+				    for (int i = 0; i < frameCount - startFrame; i++)
+					    timeData[i] = buf2[(startFrame + i) * channelCount + channelIndex];
+				    if (startFrame == 0)
+					    break;
+			    }
+
+			    if (latency == 0)
+			    {
+				    for (unsigned i = 0; i < channelCount; i++)
+					    buf[i] = 0.0f;
+			    }
+
+			    if (startFrame == -1)
+				    latency += frameCount;
+		    }
+            if(startFrame==-1)return true;
+            latency+=startFrame;
+            fftw_execute(planForward);
+            return true;
+        };
+        // A plug-in copy can still be loading in the background (for example
+        // an FIR computed from a preset) or ramping a smoothed parameter when
+        // the first impulse arrives, so one measurement may catch it half way.
+        // Repeat until two measurements agree (0.05 dB, same latency), within
+        // 2.5 s; the last measurement is published either way.
+        bool measured=measure();
+        if(measured && startFrame!=-1 && engine.hasAnalysisClones()) {
+            std::vector<double> previous(frameCount/2);
+            const auto deadline=timer.elapsed()+2500;
+            for(unsigned round=0;round<12 && timer.elapsed()<deadline;++round) {
+                double floor=0;
+                for(int i=0;i<frameCount/2;i++){previous[i]=std::hypot(freqData[i][0],freqData[i][1]);floor=(std::max)(floor,previous[i]);}
+                floor*=1e-4; // ignore bins 80 dB below the peak
+                const int previousLatency=latency;
+                // Let background work progress, then flush the previous tail.
+                // The first measurement right after loading is never published
+                // on its own. Once two are done, stop refining when a newer
+                // request is queued and publish the latest one.
+                if(round>0 && requestRevision.load(std::memory_order_acquire)!=revision)break;
+                for(int wait=0;wait<4 && !cancelled;wait++){QThread::msleep(25);cancelled=superseded();}
+                if(cancelled)break;
+                memset(buf,0,frameCount*channelCount*sizeof(double));
+                for(int offset=0;offset<frameCount && !analysisStatus;offset+=processQuantum){engine.process(buf2+size_t(offset)*channelCount,buf+size_t(offset)*channelCount,(std::min)(processQuantum,frameCount-offset));analysisStatus=engine.getAnalysisStatus();}
+                if(analysisStatus || !(measured=measure()) || startFrame==-1)break;
+                bool stable=latency==previousLatency;
+                for(int i=0;i<frameCount/2 && stable;i++) {
+                    const double now=std::hypot(freqData[i][0],freqData[i][1]);
+                    if((std::max)(now,previous[i])<floor)continue;
+                    stable=std::abs(20.0*std::log10((std::max)(now,1e-30)/(std::max)(previous[i],1e-30)))<0.05;
+                }
+                if(stable)break;
             }
-			processingTime += (timer.nsecsElapsed() - startTime) / 1e6;
-			processedFrames += frameCount;
-            if(analysisStatus || cancelled)break;
-
-			if (startFrame != -1)
-			{
-				for (int i = 0; i < startFrame; i++)
-				{
-					timeData[frameCount - startFrame + i] = buf2[i * channelCount + channelIndex];
-				}
-				break;
-			}
-
-			for (int i = 0; i < frameCount; i++)
-			{
-				double s = buf2[i * channelCount + channelIndex];
-				if (abs(s) > 1e-5f)
-				{
-					startFrame = i;
-					break;
-				}
-			}
-
-			if (startFrame != -1)
-			{
-				for (int i = 0; i < frameCount - startFrame; i++)
-				{
-					timeData[i] = buf2[(startFrame + i) * channelCount + channelIndex];
-				}
-
-				if (startFrame == 0)
-					break;
-			}
-
-			if (latency == 0)
-			{
-				for (unsigned i = 0; i < channelCount; i++)
-					buf[i] = 0.0f;
-			}
-
-			if (startFrame == -1)
-				latency += frameCount;
-		}
+        }
 
         if(cancelled)continue;
         const double processingCpuTime=(std::max)(0.0,analysisOwnerCpuMilliseconds()-ownerCpuBefore)+(std::max)(0.0,engine.getAnalysisCpuMilliseconds()-hostCpuBefore);
 		double peakGain;
 		if (!analysisStatus && startFrame != -1)
 		{
-			latency += startFrame;
-
-			fftw_execute(planForward);
-
 			peakGain = -DBL_MAX;
 
 			for (int i = 0; i < frameCount / 2; i++)
@@ -310,7 +360,7 @@ memset(buf,0,frameCount*channelCount*sizeof(double));
 		mutex.lock();
         // A request can change after the final DSP quantum, during FFT.
         // Check under the same mutex as setParameters before publishing.
-        if(quit.load(std::memory_order_acquire) || requestRevision.load(std::memory_order_acquire)!=revision) {
+        if(superseded()) {
             mutex.unlock();continue;
         }
 		if (this->freqDataLength != frameCount)

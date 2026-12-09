@@ -34,6 +34,7 @@ public:
         ioChanges=std::strcmp(mode,"io-layout-once")==0;
         float32Only=std::strcmp(mode,"float32")==0;
         float64Only=std::strcmp(mode,"float64")==0;
+        busActivationResets=std::strcmp(mode,"bus-activation-reset")==0;
         context->queryInterface(IComponentHandler::iid,reinterpret_cast<void**>(&handler));
 #ifdef EQAPO_FIXTURE_ROUTING
         GetEnvironmentVariableA("EQAPO_FIXTURE_LAYOUT",routingMode,sizeof(routingMode));latency=0;
@@ -45,8 +46,11 @@ public:
 #ifdef EQAPO_FIXTURE_ROUTING
         addAudioOutput(STR16("Main"),strcmp(routingMode,"fixed-surround")==0 ? SpeakerArr::k51 : SpeakerArr::kStereo);
 #elif defined(EQAPO_FIXTURE_ASYMMETRIC)
+        // EQAPO_FIXTURE_LAYOUT=decoder41: a stereo to 4.1 (L R LFE Ls Rs)
+        // decoder with no center, like RetroSurround's 4.1 mode.
+        GetEnvironmentVariableA("EQAPO_FIXTURE_LAYOUT",routingMode,sizeof(routingMode));
         latency=0;
-        addAudioOutput(STR16("Main"),SpeakerArr::k51);
+        addAudioOutput(STR16("Main"),strcmp(routingMode,"decoder41")==0 ? SpeakerArr::k41Music : SpeakerArr::k51);
 #else
         addAudioOutput(STR16("Main"),SpeakerArr::kStereo);
 #endif
@@ -67,11 +71,16 @@ public:
         if(strcmp(routingMode,"fixed-surround")==0 && (in[0]!=SpeakerArr::k51 || out[0]!=SpeakerArr::k51))return kResultFalse;
         if(strcmp(routingMode,"symmetric")==0 && in[0]!=out[0])return kResultFalse;
 #elif defined(EQAPO_FIXTURE_ASYMMETRIC)
-        if(in[0]!=SpeakerArr::kStereo || (out[0]!=SpeakerArr::k51 && out[0]!=SpeakerArr::k71Music))return kResultFalse;
+        if(strcmp(routingMode,"decoder41")==0){if(in[0]!=SpeakerArr::kStereo || out[0]!=SpeakerArr::k41Music)return kResultFalse;}
+        else if(in[0]!=SpeakerArr::kStereo || (out[0]!=SpeakerArr::k51 && out[0]!=SpeakerArr::k71Music))return kResultFalse;
 #else
         if(SpeakerArr::getChannelCount(in[0])>8 || in[0]!=out[0]) return kResultFalse;
 #endif
-        getAudioInput(0)->setArrangement(in[0]);getAudioInput(1)->setArrangement(in[1]);getAudioOutput(0)->setArrangement(out[0]);acceptedLayout=true;return kResultOk;
+        getAudioInput(0)->setArrangement(in[0]);getAudioInput(1)->setArrangement(in[1]);getAudioOutput(0)->setArrangement(out[0]);acceptedLayout=true;
+        // Like older JUCE wrappers: an arrangement change rebuilds the bus
+        // map and forgets which buses the host activated before it.
+        if(busActivationResets){getAudioInput(0)->setActive(false);getAudioInput(1)->setActive(false);getAudioOutput(0)->setActive(false);}
+        return kResultOk;
     }
     tresult PLUGIN_API getState(IBStream* stream) override {
         const uint32 marker=0x434F4D50;stream->write((void*)&marker,sizeof(marker));return stream->write(&gain,sizeof(gain));
@@ -99,6 +108,9 @@ public:
             if(crashes)RaiseFailFastException(nullptr,nullptr,0);
         }
         if(data.numInputs!=2 || data.numOutputs!=1 || data.inputs[1].numChannels!=0) return kResultFalse;
+        // Such a plug-in skips an inactive main bus and still reports success,
+        // leaving the host's output buffers untouched.
+        if(busActivationResets && (!getAudioInput(0)->isActive() || !getAudioOutput(0)->isActive()))return kResultOk;
         double meterSquared=0;
         for(int32 f=0;f<data.numSamples;++f,++position) {
             if(data.inputParameterChanges) for(int32 q=0;q<data.inputParameterChanges->getParameterCount();++q) {
@@ -136,7 +148,7 @@ private:
     std::array<std::array<double,258>,8> history{};
     std::uint64_t position=0;double gain=1;bool hangs=false,crashes=false;
     uint32 latency=257;bool latencyChanges=false,reloads=false,float32Only=false,float64Only=false,restarted=false;
-    bool rejectRepeatedLayouts=false,acceptedLayout=false,ioChanges=false;
+    bool rejectRepeatedLayouts=false,acceptedLayout=false,ioChanges=false,busActivationResets=false;
     IComponentHandler* handler=nullptr;
 };
 class FixtureView final:public IPlugView,public IPlugViewContentScaleSupport {

@@ -780,7 +780,9 @@ void MainWindow::updateAnalysisPanel()
 {
 	analysisThread->beginGetResult();
     // A queued completion may arrive after another configuration was saved.
-    if(analysisThread->getResultRevision()!=analysisThread->getRequestRevision()) {
+    // A live request (an open VST panel) shows each result while newer edits
+    // are queued; other requests drop results that are already outdated.
+    if(analysisThread->getResultRevision()!=analysisThread->getRequestRevision() && !analysisThread->isPendingLive()) {
         analysisThread->endGetResult();return;
     }
 	int sampleRate = analysisThread->getFreqDataSampleRate();
@@ -1010,10 +1012,28 @@ bool MainWindow::askForClose(int tabIndex)
 	return true;
 }
 
-void MainWindow::startAnalysis()
+bool MainWindow::isAnalysisOnScreen() const
 {
-	if (!ui->analysisDockWidget->isVisible())
+	return ui->analysisDockWidget->isVisible() && !isMinimized();
+}
+
+void MainWindow::changeEvent(QEvent* event)
+{
+	QMainWindow::changeEvent(event);
+	if (event->type() == QEvent::WindowStateChange && analysisSkipped && !isMinimized())
+		QTimer::singleShot(0, this, [this]() { startAnalysis(); });
+}
+
+void MainWindow::startAnalysis(bool live)
+{
+	// Each analysis runs a copy of every VST in the chain; skip it while
+	// nobody can see the result (live panel edits included).
+	if (!isAnalysisOnScreen())
+	{
+		analysisSkipped = true;
 		return;
+	}
+	analysisSkipped = false;
 
 	shared_ptr<AbstractAPOInfo> selectedDevice;
 
@@ -1040,7 +1060,16 @@ void MainWindow::startAnalysis()
 			configPath = configDir.absoluteFilePath("config.txt");
 		configPath = QDir::toNativeSeparators(configPath);
 
-		analysisThread->setParameters(selectedDevice, channelMask, ui->analysisChannelComboBox->currentIndex(), configPath, ui->resolutionSpinBox->value());
+		// Open VST panels edit state that reaches the file only when the panel
+		// closes; analyze what is audible now, from every open file.
+		std::unordered_map<std::wstring, FilterEngine::AnalysisVSTState> vstStates;
+		for (int i = 0; i < ui->tabWidget->count(); i++)
+		{
+			QScrollArea* tabArea = qobject_cast<QScrollArea*>(ui->tabWidget->widget(i));
+			if (FilterTable* table = tabArea ? qobject_cast<FilterTable*>(tabArea->widget()) : nullptr)
+				table->collectLiveStates(vstStates);
+		}
+		analysisThread->setParameters(selectedDevice, channelMask, ui->analysisChannelComboBox->currentIndex(), configPath, ui->resolutionSpinBox->value(), std::move(vstStates), live);
 	}
 }
 

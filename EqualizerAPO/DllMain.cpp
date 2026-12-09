@@ -47,9 +47,23 @@ STDAPI DllCanUnloadNow()
 		return S_FALSE;
 }
 
+static const wstring clsidRoot = L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\";
+
+// Every class this DLL serves: the two stages, in the regular and offload slots.
+struct ApoClass {const CRegAPOProperties<1>* properties;const wchar_t* name;};
+static const ApoClass apoClasses[] = {
+	{&EqualizerAPO::regPostMixProperties, L"EqualizerAPO Post-Mix Class"},
+	{&EqualizerAPO::regPreMixProperties, L"EqualizerAPO Pre-Mix Class"},
+	{&EqualizerAPO::regOffloadPostMixProperties, L"EqualizerAPO Offload Post-Mix Class"},
+	{&EqualizerAPO::regOffloadPreMixProperties, L"EqualizerAPO Offload Pre-Mix Class"},
+};
+
 STDAPI DllGetClassObject(const CLSID& clsid, const IID& iid, void** ppv)
 {
-	if (clsid != EQUALIZERAPO_POST_MIX_GUID && clsid != EQUALIZERAPO_PRE_MIX_GUID)
+	bool known = false;
+	for (const ApoClass& apoClass : apoClasses)
+		known = known || clsid == apoClass.properties->m_Properties.clsid;
+	if (!known)
 		return CLASS_E_CLASSNOTAVAILABLE;
 
 	ClassFactory* factory = new ClassFactory();
@@ -62,48 +76,43 @@ STDAPI DllGetClassObject(const CLSID& clsid, const IID& iid, void** ppv)
 	return hr;
 }
 
+static void unregisterAll()
+{
+	for (const ApoClass& apoClass : apoClasses)
+		UnregisterAPO(apoClass.properties->m_Properties.clsid);
+}
+
 STDAPI DllRegisterServer()
 {
 	wchar_t filename[1024];
 	GetModuleFileNameW(hModule, filename, sizeof(filename) / sizeof(wchar_t));
 
-	HRESULT hr = RegisterAPO(EqualizerAPO::regPostMixProperties);
-	if (FAILED(hr))
+	for (const ApoClass& apoClass : apoClasses)
 	{
-		UnregisterAPO(EQUALIZERAPO_POST_MIX_GUID);
-		return hr;
-	}
-
-	hr = RegisterAPO(EqualizerAPO::regPreMixProperties);
-	if (FAILED(hr))
-	{
-		UnregisterAPO(EQUALIZERAPO_POST_MIX_GUID);
-		UnregisterAPO(EQUALIZERAPO_PRE_MIX_GUID);
-		return hr;
+		HRESULT hr = RegisterAPO(*apoClass.properties);
+		if (FAILED(hr))
+		{
+			unregisterAll();
+			return hr;
+		}
 	}
 
 	try
 	{
-		wstring apoClsidString = RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID);
+		for (const ApoClass& apoClass : apoClasses)
+		{
+			wstring apoClsidString = RegistryHelper::getGuidString(apoClass.properties->m_Properties.clsid);
 
-		RegistryHelper::createKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString);
-		RegistryHelper::writeValue(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString, L"", L"EqualizerAPO Post-Mix Class");
-		RegistryHelper::createKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32");
-		RegistryHelper::writeValue(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32", L"", filename);
-		RegistryHelper::writeValue(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32", L"ThreadingModel", L"Both");
-
-		apoClsidString = RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID);
-
-		RegistryHelper::createKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString);
-		RegistryHelper::writeValue(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString, L"", L"EqualizerAPO Pre-Mix Class");
-		RegistryHelper::createKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32");
-		RegistryHelper::writeValue(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32", L"", filename);
-		RegistryHelper::writeValue(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32", L"ThreadingModel", L"Both");
+			RegistryHelper::createKey(clsidRoot + apoClsidString);
+			RegistryHelper::writeValue(clsidRoot + apoClsidString, L"", apoClass.name);
+			RegistryHelper::createKey(clsidRoot + apoClsidString + L"\\InprocServer32");
+			RegistryHelper::writeValue(clsidRoot + apoClsidString + L"\\InprocServer32", L"", filename);
+			RegistryHelper::writeValue(clsidRoot + apoClsidString + L"\\InprocServer32", L"ThreadingModel", L"Both");
+		}
 	}
 	catch (RegistryException e)
 	{
-		UnregisterAPO(EQUALIZERAPO_POST_MIX_GUID);
-		UnregisterAPO(EQUALIZERAPO_PRE_MIX_GUID);
+		unregisterAll();
 		return E_FAIL;
 	}
 
@@ -114,15 +123,14 @@ STDAPI DllUnregisterServer()
 {
 	try
 	{
-		wstring apoClsidString = RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID);
-
-		RegistryHelper::deleteKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32");
-		RegistryHelper::deleteKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString);
-
-		apoClsidString = RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID);
-
-		RegistryHelper::deleteKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString + L"\\InprocServer32");
-		RegistryHelper::deleteKey(L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\CLSID\\" + apoClsidString);
+		for (const ApoClass& apoClass : apoClasses)
+		{
+			wstring apoClsidString = RegistryHelper::getGuidString(apoClass.properties->m_Properties.clsid);
+			if (!RegistryHelper::keyExists(clsidRoot + apoClsidString))
+				continue;
+			RegistryHelper::deleteKey(clsidRoot + apoClsidString + L"\\InprocServer32");
+			RegistryHelper::deleteKey(clsidRoot + apoClsidString);
+		}
 	}
 	catch (RegistryException e)
 	{
@@ -131,6 +139,8 @@ STDAPI DllUnregisterServer()
 
 	HRESULT hr = UnregisterAPO(EQUALIZERAPO_POST_MIX_GUID);
 	UnregisterAPO(EQUALIZERAPO_PRE_MIX_GUID);
+	UnregisterAPO(EQUALIZERAPO_OFFLOAD_POST_MIX_GUID);
+	UnregisterAPO(EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID);
 
 	return hr;
 }

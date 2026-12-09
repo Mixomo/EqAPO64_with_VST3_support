@@ -22,6 +22,7 @@
 
 #include "FilterEngine.h"
 #include "helpers/MemoryHelper.h"
+#include "filters/OutProcVSTPluginFilter.h"
 #include "FilterConfiguration.h"
 
 using namespace std;
@@ -31,6 +32,9 @@ FilterConfiguration::FilterConfiguration(FilterEngine* engine, const vector<Filt
 	this->allChannelCount = allChannelCount;
     channelLatencies.assign(allChannelCount,0);
     warmupMargin=2*engine->getMaxFrameCount()+unsigned(engine->getSampleRate()/100);
+    // Longer than the plug-in host's own startup allowance, so a slow but
+    // healthy plug-in is never cut in dry; this is only a last-resort net.
+    stallFrameBudget=(std::max)(1u,unsigned(engine->getSampleRate())*20);
     alignment.prepare(engine->getOutputChannelCount(),unsigned(engine->getSampleRate()*10),engine->getMaxFrameCount(),unsigned(engine->getSampleRate()));
 	realChannelCount = engine->getRealChannelCount();
 	outputChannelCount = engine->getOutputChannelCount();
@@ -49,6 +53,55 @@ FilterConfiguration::FilterConfiguration(FilterEngine* engine, const vector<Filt
 	this->filterInfos = (FilterInfo**)MemoryHelper::alloc(filterCount * sizeof(FilterInfo*));
 	for (size_t i = 0; i < filterCount; i++)
 		this->filterInfos[i] = filterInfos[i];
+    resolveChannels();
+    linkVSTChains();
+}
+
+// FilterEngine leaves a filter's channel list empty when it equals the one
+// before (process() then reuses the previous list). Resolve those lists once,
+// so latency tracking and VST chaining see the channels each filter really
+// reads and writes.
+void FilterConfiguration::resolveChannels()
+{
+    resolvedChannels.resize(filterCount);
+    ChannelList in,out;
+    for(unsigned i=0;i<filterCount;++i) {
+        const FilterInfo* info=filterInfos[i];
+        if(info->inChannels)in={info->inChannels,info->inChannelCount};
+        if(info->outChannels)out={info->outChannels,info->outChannelCount};
+        resolvedChannels[i]={in,out};
+        // process() swaps the sample lists after a filter that is not in place.
+        if(!info->inPlace)std::swap(in,out);
+    }
+}
+
+// Consecutive VST modules that process the same channels, with nothing in
+// between, pass their blocks worker to worker (see AsyncAudioClient.h): the
+// chain then adds one transport delay instead of one per module. A filter in
+// between (an EQ, Preamp, Copy, Channel selection) ends the chain, since it
+// runs here. EQAPO_VST_CHAIN=0 keeps every module on its own transport.
+void FilterConfiguration::linkVSTChains()
+{
+    wchar_t option[4]{};
+    if(GetEnvironmentVariableW(L"EQAPO_VST_CHAIN",option,4)==1 && option[0]==L'0')return;
+    auto same=[](const ChannelList& a,const ChannelList& b) {
+        return a.count==b.count && (!a.count || std::equal(a.channels,a.channels+a.count,b.channels));
+    };
+    std::vector<OutProcVSTPluginFilter*> run;
+    const Resolved* last=nullptr;
+    for(unsigned i=0;i<filterCount;++i) {
+        const FilterInfo* info=filterInfos[i];
+        const Resolved& channels=resolvedChannels[i];
+        auto* module=dynamic_cast<OutProcVSTPluginFilter*>(info->filter);
+        const bool candidate=module && info->inPlace && channels.in.count && same(channels.in,channels.out);
+        const bool joins=candidate && last && same(last->out,channels.in) && run.back()->canChainWith(*module);
+        if(!joins) {
+            OutProcVSTPluginFilter::linkChain(run);
+            run.clear();last=nullptr;
+        }
+        if(candidate) {run.push_back(module);last=&channels;}
+    }
+    OutProcVSTPluginFilter::linkChain(run);
 }
 
 unsigned FilterConfiguration::getAnalysisStatus() const noexcept
@@ -58,6 +111,12 @@ unsigned FilterConfiguration::getAnalysisStatus() const noexcept
         if(status)return status;
     }
     return 0;
+}
+
+bool FilterConfiguration::hasAnalysisClones() const noexcept
+{
+    for(unsigned i=0;i<filterCount;++i)if(filterInfos[i]->filter->isAnalysisClone())return true;
+    return false;
 }
 
 double FilterConfiguration::getAnalysisCpuMilliseconds() const noexcept
@@ -161,11 +220,12 @@ void FilterConfiguration::process(unsigned frameCount)
 		}
 
 		filterInfo->filter->process(currentSamples2, currentSamples, frameCount);
+        const Resolved& channels=resolvedChannels[i];
         unsigned inputLatency=0;
-        for(size_t j=0;j<filterInfo->inChannelCount;++j)
-            inputLatency=(std::max)(inputLatency,channelLatencies[filterInfo->inChannels[j]]);
+        for(size_t j=0;j<channels.in.count;++j)
+            inputLatency=(std::max)(inputLatency,channelLatencies[channels.in.channels[j]]);
         const auto latency=inputLatency+filterInfo->filter->getLatencySamples();
-        for(size_t j=0;j<filterInfo->outChannelCount;++j)channelLatencies[filterInfo->outChannels[j]]=latency;
+        for(size_t j=0;j<channels.out.count;++j)channelLatencies[channels.out.channels[j]]=latency;
 
 		if (!filterInfo->inPlace)
 		{
@@ -182,10 +242,15 @@ void FilterConfiguration::process(unsigned frameCount)
     // 10 ms crossfade. Without this, the extra delay of an earlier graph
     // (for example a buffered plug-in) stays until the engine restarts.
     if(releasePending && alignment.settled()) {target=nativeLatency;releasePending=false;}
+    // Outside a transition, follow a filter whose latency went down (a
+    // buffered plug-in stepping its transport back down, or a plug-in that
+    // reports less latency), one crossfade at a time.
+    else if(!transitionHeld && nativeLatency<targetLatency && alignment.settled()) target=nativeLatency;
     alignOutput(target,frameCount);
 }
 
 void FilterConfiguration::releaseTransitionLatency() noexcept {
+    transitionHeld=false;
     if(filterCount==0) {
         // Empty graphs are bypassed, so their output is never delayed.
         targetLatency=0;alignment.snap(0,channelLatencies.data());
@@ -202,14 +267,33 @@ unsigned FilterConfiguration::doTransition(FilterConfiguration* nextConfig, unsi
 {
     // New asynchronous filters must have delivered valid wet samples (or
     // reached their explicit failed/dry state), not just elapsed input frames.
+    //
+    // A graph whose plug-in never becomes ready must not hold the transition
+    // open forever: both graphs would keep running (only the current one is
+    // heard) and the configuration loader would wait indefinitely. After a
+    // bounded number of blocked frames the switch completes from whatever the
+    // new graph outputs.
+    bool gatesBlocked=false;
     for(unsigned i=0;i<nextConfig->filterCount;++i)
-        if(!nextConfig->filterInfos[i]->filter->isReadyForTransition())return transitionCounter;
+        if(!nextConfig->filterInfos[i]->filter->isReadyForTransition()){gatesBlocked=true;break;}
+    transitionHeld=nextConfig->transitionHeld=true;
     const unsigned commonLatency=(std::max)((std::max)(targetLatency,nextConfig->targetLatency),(std::max)(nativeLatency,nextConfig->nativeLatency));
     if(targetLatency!=commonLatency)alignOutput(commonLatency,frameCount);
     if(nextConfig->targetLatency!=commonLatency)nextConfig->alignOutput(commonLatency,frameCount);
     // Continue warming the new graph while the current graph supplies audio.
-    if(!alignment.settled() || !nextConfig->alignment.settled() ||
-       nextConfig->alignment.processedFrames()<std::uint64_t(commonLatency)+warmupMargin)return transitionCounter;
+    if(!gatesBlocked)
+    {
+        if(!alignment.settled() || !nextConfig->alignment.settled() ||
+           nextConfig->alignment.processedFrames()<std::uint64_t(commonLatency)+warmupMargin)gatesBlocked=true;
+    }
+    if(gatesBlocked)
+    {
+        transitionStallFrames+=frameCount;
+        if(transitionStallFrames<stallFrameBudget)return transitionCounter;
+        transitionStallFrames=0;
+        transitionCounter=transitionLength; // force completion on this block
+    }
+    else transitionStallFrames=0;
 	double** currentSamples = allSamples;
 	double** nextSamples = nextConfig->allSamples;
 

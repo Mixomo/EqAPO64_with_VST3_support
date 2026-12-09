@@ -57,6 +57,7 @@ public:
     void releaseTransitionLatency() noexcept;
     unsigned getAnalysisStatus() const noexcept;
     double getAnalysisCpuMilliseconds() const noexcept;
+    bool hasAnalysisClones() const noexcept;
 
 private:
 	unsigned realChannelCount;
@@ -71,7 +72,20 @@ private:
     GraphAlignment alignment;
     std::vector<unsigned> channelLatencies;
     unsigned targetLatency=0,nativeLatency=0,warmupMargin=0;
+    // Frames a crossfade has been blocked by an unready filter. Beyond this
+    // budget the transition completes anyway, so a broken plug-in cannot keep
+    // two graphs running or wedge the configuration loader.
+    unsigned stallFrameBudget=0,transitionStallFrames=0;
     bool releasePending=false;
+    // Set while this graph takes part in a transition, which keeps it at the
+    // common latency; cleared when it becomes the only graph.
+    bool transitionHeld=false;
     void alignOutput(unsigned target,unsigned frames);
+    struct ChannelList {const size_t* channels=nullptr;size_t count=0;};
+    struct Resolved {ChannelList in,out;};
+    // Per filter: the channels it reads and writes (see resolveChannels()).
+    std::vector<Resolved> resolvedChannels;
+    void resolveChannels();
+    void linkVSTChains();
 };
 #pragma AVRT_VTABLES_END

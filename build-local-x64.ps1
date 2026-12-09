@@ -46,7 +46,9 @@ if ($windowsSdkVersion -eq "") {
 # Avoid duplicate PATH/Path process variables confusing MSBuild's CL task.
 [Environment]::SetEnvironmentVariable("PATH", $null, "Process")
 $systemRoot = $env:SystemRoot
-[Environment]::SetEnvironmentVariable("Path", "$systemRoot\System32;$systemRoot;$systemRoot\System32\Wbem", "Process")
+# VsDevCmd.bat runs vswhere.exe from the Visual Studio Installer folder.
+$vsInstaller = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer"
+[Environment]::SetEnvironmentVariable("Path", "$systemRoot\System32;$systemRoot;$systemRoot\System32\Wbem;$vsInstaller", "Process")
 
 $props = @(
 	"/p:SolutionDir=`"$($root.Replace('\','/'))/`"",

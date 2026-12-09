@@ -50,6 +50,7 @@ public:
 	bool checkpointPendingEdits() override;
     bool flushPendingEdits() override;
     bool commitPendingState() override;
+    bool getLiveState(std::wstring& hostId, std::wstring& chunkData, std::unordered_map<std::wstring, float>& paramMap) const override;
     ManagedGuiProcess::Shutdown getGuiShutdownDiagnostics() const noexcept {return lastGuiProcess?lastGuiProcess->shutdown():ManagedGuiProcess::Shutdown{};}
     DWORD getOwnedGuiProcessId() const noexcept {return guiProcess?guiProcess->processId():0;}
     struct PersistenceAudit {bool panel,pending,failed;std::uint64_t generation,sequence;};
@@ -76,6 +77,8 @@ private:
 	Ui::VSTPluginFilterGUI* ui;
 	std::shared_ptr<VSTPluginLibrary> library;
 	QTimer idleTimer;
+    // Coalesces live panel edits into analysis updates (at most every 250 ms).
+    QTimer analysisTimer;
 	std::wstring chunkData;
 	std::unordered_map<std::wstring, float> paramMap;
 	QString hostId;

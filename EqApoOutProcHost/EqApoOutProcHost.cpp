@@ -1,4 +1,4 @@
-﻿#define WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
 #include <psapi.h>
@@ -30,6 +30,7 @@
 #include "outproc/BrokerAudioSession.h"
 #include "outproc/BrokerCatalog.h"
 #include "outproc/BrokerInstanceChannel.h"
+#include "outproc/SpeakerRouting.h"
 #include "outproc/HostStartupProgress.h"
 
 struct HostApartment {
@@ -94,14 +95,38 @@ struct VstRuntime
 	std::uint32_t channelCount = 0;
 	std::uint32_t maxFrames = 0;
 	std::uint32_t effectChannelCount = 0;
+	// Up-mixing plug-in: one instance whose outputs go to the device speakers
+	// by position (see outproc/SpeakerRouting.h). Empty: channels by index.
+	std::vector<EqApoSpeakers::Route> speakerRoutes;
+	std::uint64_t outputArrangement = 0;
 	bool usesGuiEffect = false;
 	bool initialized = false;
 	bool failed = false;
 };
 
+// The next module's broker session when this worker is part of a chain (see
+// OutProcAudioHeader::chainGeneration). Opened on the DSP thread when the link
+// changes, which happens only when a chain is built or a neighbour restarts.
+struct ChainTarget
+{
+    const OutProcAudioHeader* source=nullptr;
+    std::uint64_t generation=0;
+    ULONGLONG retryAfter=0;
+    HANDLE audio=nullptr,request=nullptr;
+    OutProcAudioHeader* header=nullptr;
+    void close() {
+        if(header)UnmapViewOfFile(header);
+        if(audio)CloseHandle(audio);
+        if(request)CloseHandle(request);
+        header=nullptr;audio=request=nullptr;
+    }
+    ~ChainTarget(){close();}
+};
+
 struct HostDspState
 {
     std::uint64_t warmupSamples=0;
+    ChainTarget chain;
 	bool initialized = false;
 	double currentGain = 1.0;
 	std::uint32_t channelCount = 0;
@@ -871,8 +896,13 @@ static bool initializeVst(OutProcAudioHeader* header, VstRuntime& vst)
 		vst.failed = true;
 		return false;
 	}
+	vst.outputArrangement = std::uint64_t(firstEffect->mainOutputArrangement());
+	vst.speakerRoutes.clear();
+	if (outputs > inputs)
+		EqApoSpeakers::upmixRoutes(vst.outputArrangement, unsigned(outputs), header->channelCount, vst.speakerRoutes);
+	const bool routed = !vst.speakerRoutes.empty();
 
-	const std::uint32_t effectCount = (header->channelCount + vst.effectChannelCount - 1) / vst.effectChannelCount;
+	const std::uint32_t effectCount = routed ? 1u : (header->channelCount + vst.effectChannelCount - 1) / vst.effectChannelCount;
 	vst.effects.reserve(effectCount);
 	vst.effects.push_back(std::move(firstEffect));
 	for (std::uint32_t i = 1; i < effectCount; ++i)
@@ -889,7 +919,9 @@ static bool initializeVst(OutProcAudioHeader* header, VstRuntime& vst)
 	for (std::uint32_t i = 0; i < effectCount; ++i)
 	{
 		VSTPluginInstance* effect = vst.effects[i].get();
-		if (i == effectCount - 1 && (header->channelCount % vst.effectChannelCount) != 0)
+		if (routed)
+			effect->setUsedChannelCount(int(header->channelCount));
+		else if (i == effectCount - 1 && (header->channelCount % vst.effectChannelCount) != 0)
 			effect->setUsedChannelCount(header->channelCount % vst.effectChannelCount);
 		else
 		effect->setUsedChannelCount(vst.effectChannelCount);
@@ -903,7 +935,11 @@ static bool initializeVst(OutProcAudioHeader* header, VstRuntime& vst)
         startupAudit("PROCESSOR_ACTIVATED");
 	}
 
-	const std::uint32_t emptyChannelCount = 2 * (effectCount * vst.effectChannelCount - header->channelCount);
+	// Routed: scratch outputs for every plug-in output, plus inputs the
+	// device lacks. Otherwise the padding of the last instance.
+	const std::uint32_t emptyChannelCount = routed
+		? std::uint32_t(inputs + outputs)
+		: 2 * (effectCount * vst.effectChannelCount - header->channelCount);
 	vst.emptyChannels.assign(emptyChannelCount, std::vector<double>(header->maxFrames, 0.0));
 	vst.inputArray.resize(64);
 	vst.outputArray.resize(64);
@@ -932,6 +968,48 @@ static bool processVst(OutProcAudioHeader* header, HostDspState& state)
     memset(output,0,std::size_t(header->channelCount)*header->maxFrames*sizeof(double));
 	std::uint32_t channelOffset = 0;
 	std::uint32_t emptyChannelIndex = 0;
+	const bool routed = !state.vst.speakerRoutes.empty();
+	if (routed)
+	{
+		// Inputs by index (the stereo source sits on the front pair); every
+		// output into a scratch channel, then summed onto its device speaker.
+		VSTPluginInstance* effect = state.vst.effects.front().get();
+		const int inputs = effect->numInputs(), outputs = effect->numOutputs();
+		for (int j = 0; j < inputs; ++j)
+			state.vst.inputArray[j] = std::uint32_t(j) < header->channelCount
+				? input + std::size_t(j) * header->maxFrames
+				: state.vst.emptyChannels[emptyChannelIndex++].data();
+		for (int j = 0; j < outputs; ++j)
+			state.vst.outputArray[j] = state.vst.emptyChannels[emptyChannelIndex++].data();
+		if (effect->canDoubleReplacing())
+			effect->processDoubleReplacing(state.vst.inputArray.data(), state.vst.outputArray.data(), static_cast<int>(header->frameCount));
+		else
+		{
+			for (int j = 0; j < inputs; ++j)
+				convertDoubleToFloat(state.vst.floatInputs[j], state.vst.inputArray[j], header->frameCount);
+			if (effect->canReplacing())
+				effect->processReplacing(state.vst.floatInputs.data(), state.vst.floatOutputs.data(), static_cast<int>(header->frameCount));
+			else
+			{
+				for (int j = 0; j < outputs; ++j)
+					memset(state.vst.floatOutputs[j], 0, header->frameCount * sizeof(float));
+				effect->process(state.vst.floatInputs.data(), state.vst.floatOutputs.data(), static_cast<int>(header->frameCount));
+			}
+			for (int j = 0; j < outputs; ++j)
+				convertFloatToDouble(state.vst.outputArray[j], state.vst.floatOutputs[j], header->frameCount);
+		}
+		if (!effect->isProcessingValid())
+			return false;
+		for (const auto& route : state.vst.speakerRoutes)
+		{
+			const double* from = state.vst.outputArray[route.source];
+			double* to = output + std::size_t(route.target) * header->maxFrames;
+			for (std::uint32_t f = 0; f < header->frameCount; ++f)
+				to[f] += from[f] * route.gain;
+		}
+		header->hostState = 3;
+		return true;
+	}
 
 	for (std::size_t effectIndex = 0; effectIndex < state.vst.effects.size(); ++effectIndex)
 	{
@@ -1030,6 +1108,59 @@ static std::uint64_t analysisThreadCpu100ns()
     return (std::uint64_t(kernel.dwHighDateTime)<<32)+kernel.dwLowDateTime+(std::uint64_t(user.dwHighDateTime)<<32)+user.dwLowDateTime;
 }
 
+// The next module of the chain this worker forwards to, or nullptr.
+static OutProcAudioHeader* resolveChainTarget(OutProcAudioHeader* h,ChainTarget& target) {
+    const auto generation=h->chainGeneration.load(std::memory_order_acquire);
+    if(!generation) {target.close();target.source=nullptr;target.generation=0;return nullptr;}
+    if(target.source==h && target.generation==generation) {
+        if(target.header)return target.header;
+        if(GetTickCount64()<target.retryAfter)return nullptr;
+    }
+    wchar_t space[_countof(h->chainSpace)]{},id[_countof(h->chainId)]{};
+    memcpy(space,h->chainSpace,sizeof(space));memcpy(id,h->chainId,sizeof(id));
+    if(h->chainGeneration.load(std::memory_order_acquire)!=generation)return nullptr;
+    space[_countof(space)-1]=0;id[_countof(id)-1]=0;
+    target.close();target.source=h;target.generation=generation;
+    target.retryAfter=GetTickCount64()+250;
+    static const std::wstring user=EqApoControl::currentUserSid();
+    const auto base=EqApoBroker::prefix(space,id,user);
+    if(base.empty())return nullptr;
+    target.audio=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,(base+L"Audio").c_str());
+    target.request=OpenEventW(EVENT_MODIFY_STATE,FALSE,(base+L"Request").c_str());
+    std::size_t bytes=0;
+    if(target.audio && target.request && OutProcAudioSharedMemorySize(h->channelCount,h->maxFrames,bytes))
+        target.header=static_cast<OutProcAudioHeader*>(MapViewOfFile(target.audio,FILE_MAP_ALL_ACCESS,0,0,bytes));
+    // Same block format, or the next worker could not read these blocks.
+    if(!target.header || target.header->magic!=OUTPROC_AUDIO_MAGIC || target.header->version!=OUTPROC_AUDIO_VERSION
+        || target.header->channelCount!=h->channelCount || target.header->maxFrames!=h->maxFrames
+        || target.header->sampleRate!=h->sampleRate || target.header->analysisOnly) {
+        target.close();return nullptr;
+    }
+    return target.header;
+}
+
+// Hands a finished block to the next worker as its input. A full queue drops
+// the block; the audio engine then plays it aligned dry, as for any late block.
+static void forwardChainBlock(OutProcAudioHeader* h,const OutProcAudioSlot& done,bool ok,unsigned ownLatency,ChainTarget& target) {
+    auto* next=target.header;
+    OutProcAudioSlot* free=nullptr;
+    for(unsigned i=0;i<OUTPROC_AUDIO_SLOTS && !free;++i) {
+        auto* slot=OutProcSlot(next,i);
+        std::uint32_t expected=SLOT_FREE;
+        if(slot->state.compare_exchange_strong(expected,SLOT_PROCESSING,std::memory_order_acq_rel))free=slot;
+    }
+    if(!free) {next->overruns.fetch_add(1,std::memory_order_relaxed);return;}
+    const auto samples=static_cast<std::size_t>(h->channelCount)*h->maxFrames;
+    memcpy(OutProcSlotInput(free),OutProcAudioOutput(h),samples*sizeof(double));
+    free->frames=done.frames;free->sequence=done.sequence;free->streamSample=done.streamSample;
+    free->epoch=next->sessionEpoch.load(std::memory_order_acquire);
+    free->status=ok ? OUTPROC_AUDIO_STATUS_OK : OUTPROC_AUDIO_STATUS_ERROR;
+    free->upstreamLatency=done.upstreamLatency+ownLatency;free->chained=1;
+    free->state.store(SLOT_INPUT,std::memory_order_release);
+    next->produced.fetch_add(1,std::memory_order_relaxed);
+    SetEvent(target.request);
+}
+
 static void processAsyncSlots(OutProcAudioHeader* h,HostDspState& state) {
     if(!h || h->magic!=OUTPROC_AUDIO_MAGIC || h->version!=OUTPROC_AUDIO_VERSION) return;
     h->heartbeat.fetch_add(1,std::memory_order_release);
@@ -1072,15 +1203,37 @@ static void processAsyncSlots(OutProcAudioHeader* h,HostDspState& state) {
         h->requestSeq=selected->sequence;
         const auto samples=static_cast<std::size_t>(h->channelCount)*h->maxFrames;
         memcpy(OutProcAudioInput(h),OutProcSlotInput(selected),samples*sizeof(double));
+        // A block an earlier worker of the chain failed (or was warming up)
+        // still runs through this plug-in, to keep its state, but is no output.
+        const bool inputOk=selected->status==OUTPROC_AUDIO_STATUS_OK;
         bool ok=processBlock(h,state);
         if(ok && state.warmupSamples)state.warmupSamples-= (std::min)(state.warmupSamples,std::uint64_t(selected->frames));
+        unsigned ownLatency=state.vst.effects.empty() ? 0u : unsigned((std::max)(0,state.vst.effects.front()->getInitialDelay()));
+        auto* target=resolveChainTarget(h,state.chain);
+        // In a chain, a plug-in that fails this block passes the chain's
+        // audio on unprocessed (what it plays unchained: dry), instead of
+        // turning every later module's output into an error.
+        const bool passThrough=!ok && (selected->chained || target);
+        if(passThrough) {
+            memcpy(OutProcAudioOutput(h),OutProcAudioInput(h),samples*sizeof(double));
+            ownLatency=0;
+            h->pluginLatency.store(selected->upstreamLatency,std::memory_order_release);
+            h->ready.store(1u,std::memory_order_release);
+        }
         if(ok && !state.vst.effects.empty()) {
-            h->pluginLatency.store(state.vst.effects.front()->getInitialDelay(),std::memory_order_release);
+            // The last worker of a chain reports the delay of every plug-in in it.
+            h->pluginLatency.store(ownLatency+selected->upstreamLatency,std::memory_order_release);
             h->ready.store(state.warmupSamples ? 0u : 1u,std::memory_order_release);
         }
-        selected->status=ok && !state.warmupSamples ? OUTPROC_AUDIO_STATUS_OK : OUTPROC_AUDIO_STATUS_ERROR;
-        memcpy(OutProcSlotOutput(h,selected),OutProcAudioOutput(h),samples*sizeof(double));
-        selected->state.store(SLOT_OUTPUT,std::memory_order_release);
+        const bool blockOk=passThrough ? inputOk : ok && inputOk && !state.warmupSamples;
+        if(target) {
+            forwardChainBlock(h,*selected,blockOk,ownLatency,state.chain);
+            selected->state.store(SLOT_FREE,std::memory_order_release);
+        } else {
+            selected->status=blockOk ? OUTPROC_AUDIO_STATUS_OK : OUTPROC_AUDIO_STATUS_ERROR;
+            memcpy(OutProcSlotOutput(h,selected),OutProcAudioOutput(h),samples*sizeof(double));
+            selected->state.store(SLOT_OUTPUT,std::memory_order_release);
+        }
         h->consumed.fetch_add(1,std::memory_order_relaxed);
     }
 }
@@ -1122,7 +1275,13 @@ static int runHostMain(int argc, wchar_t** argv)
         if(!stop)return 17;ResetEvent(stop);
         struct Stop {HANDLE value;~Stop(){CloseHandle(value);}} stopOwner{stop};
         const auto started=GetTickCount64();
+        // Publishers set these after adding a request; the poll below remains
+        // for publishers that predate them and for events created later.
+        HANDLE wakes[2]{};
+        struct Wakes {HANDLE* value;~Wakes(){for(unsigned i=0;i<2;++i)if(value[i])CloseHandle(value[i]);}} wakesOwner{wakes};
         for(;;){
+            const wchar_t* spaces[2]={L"Global",L"Local"};
+            for(unsigned i=0;i<2;++i)if(!wakes[i])wakes[i]=OpenEventW(SYNCHRONIZE,FALSE,EqApoBroker::catalogWakeName(spaces[i],EqApoControl::canonicalSid(user)).c_str());
             for(const auto* space:{L"Global",L"Local"}){
                 EqApoBroker::Catalog catalog;if(!catalog.open(space,user,false))continue;
                 EqApoBroker::CatalogRequest request;
@@ -1142,7 +1301,8 @@ static int runHostMain(int argc, wchar_t** argv)
                 }
             }
             if(once && GetTickCount64()-started>5000)return 19;
-            if(WaitForSingleObject(stop,250)==WAIT_OBJECT_0)return 0;
+            HANDLE waits[3]={stop};DWORD count=1;for(HANDLE wake:wakes)if(wake)waits[count++]=wake;
+            if(WaitForMultipleObjects(count,waits,FALSE,250)==WAIT_OBJECT_0)return 0;
         }
     }
 
@@ -1397,6 +1557,7 @@ static int runHostMain(int argc, wchar_t** argv)
     OutProcAudioHeader* nextHeader=nullptr;EqApoControl::NativeViewChannel* nextView=nullptr;HANDLE nextViewHandle=nullptr;
     std::uint64_t nextSequence=0,appliedSequence=0;
     bool idle=false;
+    constexpr ULONGLONG retiredLeaseMs=60000;
     while(true) {
         if(persistent){
             EqApoBroker::InstanceRequest handoff;
@@ -1420,13 +1581,18 @@ static int runHostMain(int argc, wchar_t** argv)
         }
         if(finished.load(std::memory_order_acquire)){
             if(!persistent)break;
-            if(!idle){if(processor.joinable())processor.join();broker->stopLeaseWatch();header->ready.store(0);idle=true;idleLease.deadline.store(GetTickCount64()+5000);}
+            // A retired worker stays loaded for a minute: a paused stream
+            // closes its engine, and the next engine of that device reclaims
+            // this worker on resume (FilterEngine parks its worker ids), so
+            // playback continues processed instead of dry while a new worker
+            // loads the plug-in. Unclaimed workers then exit.
+            if(!idle){if(processor.joinable())processor.join();broker->stopLeaseWatch();header->ready.store(0);idle=true;idleLease.deadline.store(GetTickCount64()+retiredLeaseMs);}
             // An open native editor owns the retired instance during bypass.
-            // Keep visible and hidden views alive; release normally five seconds
-            // after the window closes. Handoff itself retains its bounded deadline.
+            // Keep visible and hidden views alive, and the worker loaded at least
+            // five seconds after the window closes. Handoff keeps its bounded deadline.
             const auto retainedView=nativeViewAudit.getWindowForAudit();
             if(!nextBroker && retainedView && IsWindow(retainedView))
-                idleLease.deadline.store(GetTickCount64()+5000);
+                idleLease.deadline.store((std::max)(idleLease.deadline.load(),GetTickCount64()+5000));
             if(!nextBroker && GetTickCount64()+500>=idleLease.deadline.load())break;
             if(nextBroker){
                 panelPreview.end();
@@ -1510,7 +1676,11 @@ static int runHostMain(int argc, wchar_t** argv)
         std::uint32_t structuralFlags=0;
         for(const auto& effect:dspState.vst.effects)structuralFlags|=effect->pendingRestartMask();
         const bool structural=structuralFlags & (Steinberg::Vst::kReloadComponent|Steinberg::Vst::kIoChanged|Steinberg::Vst::kLatencyChanged);
-        if(structural)nativeViewAudit.close();
+        // A latency or I/O change only stops and prepares processing again:
+        // component, controller and view stay, so an open panel stays open
+        // (choosing another FFT size in an up-mixer used to close it). Only
+        // a component reload, or a new plug-in instance below, ends the view.
+        if(structuralFlags & Steinberg::Vst::kReloadComponent)nativeViewAudit.close();
         if(structural && !header->analysisOnly) {
             header->ready.store(0,std::memory_order_release);
             header->sessionEpoch.fetch_add(1,std::memory_order_acq_rel);
@@ -1521,8 +1691,12 @@ static int runHostMain(int argc, wchar_t** argv)
         if(!dspState.vst.effects.empty()) {
             auto* first=dspState.vst.effects.front().get();
             const auto channelShape=unsigned((std::max)(first->numInputs(),first->numOutputs()));
-            if(channelShape!=dspState.vst.effectChannelCount) {
+            // Same channel count, other speakers (7.1 standard -> panorama)
+            // still changes where an up-mixer's outputs must go.
+            if(channelShape!=dspState.vst.effectChannelCount
+                || std::uint64_t(first->mainOutputArrangement())!=dspState.vst.outputArrangement) {
                 first->readFromEffect(dspState.vst.config.chunkData,dspState.vst.config.paramMap);
+                nativeViewAudit.close();
                 dspState.vst.initialized=false;
                 if(!initializeVst(header,dspState.vst))ExitProcess(23);
             }

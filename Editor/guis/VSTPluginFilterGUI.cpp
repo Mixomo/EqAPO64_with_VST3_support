@@ -144,6 +144,9 @@ VSTPluginFilterGUI::VSTPluginFilterGUI(std::shared_ptr<VSTPluginLibrary> library
 	connect(&idleTimer, &QTimer::timeout, this, &VSTPluginFilterGUI::on_idle);
 	idleTimer.setTimerType(Qt::PreciseTimer);
 	idleTimer.setInterval(16);
+    analysisTimer.setSingleShot(true);
+    analysisTimer.setInterval(250);
+    connect(&analysisTimer, &QTimer::timeout, this, &IFilterGUI::liveStateChanged);
 }
 
 VSTPluginFilterGUI::~VSTPluginFilterGUI()
@@ -230,6 +233,14 @@ bool VSTPluginFilterGUI::commitPendingState()
     if(nativeDspPanel)on_idle();
     if(!nativeStatePending || nativeStateSaveFailed)return false;
     nativeStatePending=false;
+    return true;
+}
+
+bool VSTPluginFilterGUI::getLiveState(std::wstring& id, std::wstring& chunk, std::unordered_map<std::wstring, float>& params) const
+{
+    // Only an open native panel edits state that is not yet in the row text.
+    if(!nativeDspPanel || hostId.isEmpty())return false;
+    id=hostId.toStdWString();chunk=chunkData;params=paramMap;
     return true;
 }
 
@@ -555,6 +566,7 @@ void VSTPluginFilterGUI::on_idle()
             nativePanelGeneration=view.generation;
             if(nativeClosePending)nativePanelControl(3);
         }
+        bool liveChange=!view.edits.empty();
         for(const auto& edit:view.edits)paramMap[L"#"+std::to_wstring(edit.id)]=float(edit.normalized);
         if(view.snapshotSequence && (view.generation!=nativeSnapshotGeneration || view.snapshotSequence!=nativeSnapshotSequence)) {
             OutProcVSTConfig saved;
@@ -567,12 +579,14 @@ void VSTPluginFilterGUI::on_idle()
                 // config.txt here would replace that component for every edit.
                 // Keep its complete checkpoint and commit when the view closes.
                 nativeStatePending |= changed;
+                liveChange |= changed;
                 if(hideCommitPending && outProcGuiHidden) {
                     hideCommitPending=false;
                     if(nativeStatePending && !nativeStateSaveFailed){nativeStatePending=false;updateModel();}
                 }
             }
         }
+        if(liveChange && !analysisTimer.isActive())analysisTimer.start();
         if(view.snapshotError){nativeStateSaveFailed=true;ui->statusLabel->setText(tr("Could not save the VST state"));}
         else if(view.snapshotSequence)nativeStateSaveFailed=false;
         if(view.status==2 || view.status==3){nativeViewOpening=false;pluginEditorOpened();}

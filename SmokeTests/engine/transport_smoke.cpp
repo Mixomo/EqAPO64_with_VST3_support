@@ -19,7 +19,7 @@ int wmain(int argc,wchar_t** argv) {
     if(argc<4) return 2;
     const std::wstring path=argv[1], report=argv[2];
     const unsigned duration=std::stoul(argv[3]);
-    if(duration<1 || duration>60) {std::cerr<<"Smoke duration must be 1..60 seconds\n";return 2;}
+    if(duration<1 || duration>600) {std::cerr<<"Smoke duration must be 1..600 seconds\n";return 2;}
     bool analyzer=false,oracle=false,faults=false,hybrid=false;std::wstring gainId;double oracleGain=1;unsigned block=480;
     for(int i=4;i<argc;++i) {
         const std::wstring option=argv[i];
@@ -61,8 +61,10 @@ int wmain(int argc,wchar_t** argv) {
         std::vector<double> input0(quantum),input1(quantum),output0(quantum),output1(quantum);
         double* input[]={input0.data(),input1.data()};double* output[]={output0.data(),output1.data()};
         std::vector<double> durations;durations.reserve(size_t(duration)*(rate/quantum+1)+100);
-        unsigned long long position=0,nonzero=0,oracleChecks=0,oracleFailures=0;unsigned kills=0;
+        unsigned long long position=0,nonzero=0,oracleChecks=0,oracleFailures=0;unsigned long long firstFailure=0;double firstOutput=0,firstExpected=0;unsigned firstLatency=0;unsigned kills=0;
         double lastFault=-100;
+        // EQAPO_TRACE_LATENCY=1: print each change of the declared latency.
+        const bool trace=GetEnvironmentVariableW(L"EQAPO_TRACE_LATENCY",nullptr,0)!=0;unsigned tracedLatency=~0u;
         double maxDiscontinuity=0,last=0;
         const auto started=std::chrono::steady_clock::now();auto deadline=started;
         do {
@@ -96,10 +98,14 @@ int wmain(int argc,wchar_t** argv) {
                 if(oracle && position+f>expectedLatency+rate && elapsed-lastFault>2 && (!faults || kills<4)) {
                     const auto at=position+f-(analyzer ? pluginLatency : filter.getLatencySamples());
                     const double expected=oracleGain*0.1*std::sin(at*6.283185307179586*997/rate);
-                    ++oracleChecks;if(std::abs(output0[f]-expected)>2e-6)++oracleFailures;
+                    ++oracleChecks;if(std::abs(output0[f]-expected)>2e-6 && !oracleFailures++){firstFailure=position+f;firstOutput=output0[f];firstExpected=expected;firstLatency=filter.getLatencySamples();}
                 }
             }
             position+=quantum;
+            if(trace && filter.getLatencySamples()!=tracedLatency) {
+                tracedLatency=filter.getLatencySamples();
+                std::cerr<<"latency t="<<double(position)/rate<<" s samples="<<tracedLatency<<"\n";
+            }
             if(!analyzer) {
                 deadline+=std::chrono::nanoseconds(1000000000ULL*quantum/rate);
                 const auto remaining=std::chrono::duration_cast<std::chrono::nanoseconds>(deadline-std::chrono::steady_clock::now()).count();
@@ -114,7 +120,7 @@ int wmain(int argc,wchar_t** argv) {
         } while(std::chrono::steady_clock::now()-started<std::chrono::seconds(duration));
         std::sort(durations.begin(),durations.end());
         if(!nonzero) throw std::runtime_error("NO_AUDIO");
-        if(oracle && (!oracleChecks || oracleFailures)) {std::cerr<<"oracle_checks="<<oracleChecks<<" failures="<<oracleFailures<<" latency="<<filter.getLatencySamples()<<" max_delta="<<maxDiscontinuity<<"\n";throw std::runtime_error("WET_TIMELINE_ORACLE");}
+        if(oracle && (!oracleChecks || oracleFailures)) {std::cerr<<"oracle_checks="<<oracleChecks<<" failures="<<oracleFailures<<" latency="<<filter.getLatencySamples()<<" max_delta="<<maxDiscontinuity<<" first_failure="<<firstFailure<<" output="<<firstOutput<<" expected="<<firstExpected<<" latency_then="<<firstLatency<<"\n";throw std::runtime_error("WET_TIMELINE_ORACLE");}
         if(faults && kills!=4)throw std::runtime_error("FAULT_INJECTION_COUNT");
         // The worker is launched by the signed-in user's broker, which can be
         // an installed older release. Its advertised capability, not its

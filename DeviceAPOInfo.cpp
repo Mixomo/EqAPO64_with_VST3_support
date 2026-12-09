@@ -29,6 +29,7 @@
 
 #include "helpers/StringHelper.h"
 #include "helpers/RegistryHelper.h"
+#include "helpers/LogHelper.h"
 
 using namespace std;
 
@@ -72,7 +73,244 @@ static const wchar_t* fxTitleValueName = L"{b725f130-47ef-101a-a5f1-02608c9eebac
 static const wchar_t* sfxProcessingModesValueName = L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
 static const wchar_t* mfxProcessingModesValueName = L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},6";
 static const wchar_t* efxProcessingModesValueName = L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
-static const wchar_t* defaultProcessingModeValue = L"{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+// The driver's original mode lists, saved so uninstall can put them back.
+static const wchar_t* savedSfxModesValueName = L"SfxProcessingModes";
+static const wchar_t* savedMfxModesValueName = L"MfxProcessingModes";
+static const wchar_t* savedEfxModesValueName = L"EfxProcessingModes";
+// Offloaded streams (hardware offload, as Chrome requests for media playback
+// on capable devices) do not pass through SFX/MFX/EFX: they run the offload
+// stream and mode effects instead. Without Equalizer APO in these slots an
+// offloaded stream plays without processing. LFX/GFX installations are not
+// affected because legacy effects keep the endpoint from offloading.
+static const wchar_t* offloadSfxGuidValueName = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},11";
+static const wchar_t* offloadMfxGuidValueName = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},12";
+static const wchar_t* offloadSfxProcessingModesValueName = L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},11";
+static const wchar_t* offloadMfxProcessingModesValueName = L"{d3993a3f-99c2-4402-b5ec-a92a0367664b},12";
+static const wchar_t* savedOffloadSfxModesValueName = L"OffloadSfxProcessingModes";
+static const wchar_t* savedOffloadMfxModesValueName = L"OffloadMfxProcessingModes";
+
+// Every signal processing mode except RAW (ksmedia.h). A stream's category
+// selects its mode when the driver supports that mode: Chrome's media streams
+// (AudioCategory_Media) can run in MEDIA mode, calls in COMMUNICATIONS mode.
+// Modes the driver does not support are ignored; RAW is left out because an
+// app asks for it precisely to get no effects.
+static const wchar_t* const effectProcessingModes[] = {
+	L"{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}", // DEFAULT
+	L"{4780004E-7133-41D8-8C74-660DADD2C0EE}", // MEDIA
+	L"{B26FEB0D-EC94-477C-9494-D1AB8E753F6E}", // MOVIE
+	L"{98951333-B9CD-48B1-A0A3-FF40682D73F7}", // COMMUNICATIONS
+	L"{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}", // SPEECH
+	L"{9CF2A70B-F377-403B-BD6B-360863E0355C}", // NOTIFICATION
+	L"{28941CBA-3BE6-4A78-9A76-30FD91559B64}", // FAR_FIELD_SPEECH
+};
+
+// Streaming effects are mode-gated: the engine only activates an APO whose slot
+// declares the mode the stream is running in. With only DEFAULT declared, a
+// stream in MEDIA or COMMUNICATIONS mode (on drivers that support those modes)
+// gets no effect in SFX/MFX/EFX, while LFX/GFX, which are not mode-gated, still
+// process it. We only add modes the driver itself declares in one of its own
+// lists: a mode the driver lists is one its pins support, while declaring a
+// mode the driver does not support can make the endpoint fail to start (seen on
+// a Realtek driver with composite effects: GetMixFormat failed with
+// AUDCLNT_E_UNSUPPORTED_FORMAT and the device played nothing).
+static const wchar_t* const allModeValueNames[] = {sfxProcessingModesValueName, mfxProcessingModesValueName, efxProcessingModesValueName,
+	offloadSfxProcessingModesValueName, offloadMfxProcessingModesValueName};
+static const wchar_t* const allSavedModeValueNames[] = {savedSfxModesValueName, savedMfxModesValueName, savedEfxModesValueName,
+	savedOffloadSfxModesValueName, savedOffloadMfxModesValueName};
+
+static bool containsMode(const vector<wstring>& modes, const wstring& mode)
+{
+	for (const wstring& m : modes)
+		if (_wcsicmp(m.c_str(), mode.c_str()) == 0)
+			return true;
+	return false;
+}
+
+static bool readModeList(const wstring& keyPath, const wchar_t* modeValueName, vector<wstring>& modes)
+{
+	modes.clear();
+	if (!RegistryHelper::valueExists(keyPath + L"\\FxProperties", modeValueName))
+		return false;
+	try
+	{
+		modes = RegistryHelper::readMultiValue(keyPath + L"\\FxProperties", modeValueName);
+	}
+	catch (RegistryException e)
+	{
+		LogFStatic(L"Could not read processing modes: %s", e.getMessage().c_str());
+		modes.clear();
+	}
+	return true;
+}
+
+// The driver's own list for a slot: the copy saved at the first install that
+// merged into it, otherwise what the registry holds now.
+static vector<wstring> originalProcessingModes(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* modeValueName, const wchar_t* savedValueName)
+{
+	vector<wstring> modes;
+	if (RegistryHelper::keyExists(childKeyPath) && RegistryHelper::valueExists(childKeyPath, savedValueName))
+	{
+		try
+		{
+			modes = StringHelper::split(RegistryHelper::readValue(childKeyPath, savedValueName), L';');
+		}
+		catch (RegistryException e)
+		{
+			modes.clear();
+		}
+		return modes;
+	}
+	readModeList(keyPath, modeValueName, modes);
+	return modes;
+}
+
+// DEFAULT plus every mode we merge that the driver declares in any of its lists.
+static vector<wstring> driverDeclaredModes(const wstring& keyPath, const wstring& childKeyPath)
+{
+	vector<wstring> declared;
+	for (size_t i = 0; i < sizeof(allModeValueNames) / sizeof(allModeValueNames[0]); i++)
+		for (const wstring& mode : originalProcessingModes(keyPath, childKeyPath, allModeValueNames[i], allSavedModeValueNames[i]))
+			if (!containsMode(declared, mode))
+				declared.push_back(mode);
+
+	vector<wstring> result;
+	for (const wchar_t* mode : effectProcessingModes)
+		if (mode == effectProcessingModes[0] || containsMode(declared, mode))
+			result.push_back(mode);
+	return result;
+}
+
+// The list a slot should hold while Equalizer APO is installed in it: the
+// driver's original list plus the modes it declares elsewhere.
+static vector<wstring> wantedProcessingModes(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* modeValueName, const wchar_t* savedValueName)
+{
+	vector<wstring> modes = originalProcessingModes(keyPath, childKeyPath, modeValueName, savedValueName);
+	for (const wstring& mode : driverDeclaredModes(keyPath, childKeyPath))
+		if (!containsMode(modes, mode))
+			modes.push_back(mode);
+	return modes;
+}
+
+static void mergeProcessingMode(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* modeValueName, const wchar_t* savedValueName)
+{
+	// The wanted list is computed before the original is saved, so it is based
+	// on the saved original on a reinstall (dropping modes an earlier version
+	// added) and on the current value on a first install.
+	const vector<wstring> wanted = wantedProcessingModes(keyPath, childKeyPath, modeValueName, savedValueName);
+
+	vector<wstring> current;
+	const bool existed = readModeList(keyPath, modeValueName, current);
+	// Save only the first time: on a reinstall the value already holds the
+	// list we merged, and saving that would lose the driver's original. An
+	// empty saved list means there was none, so uninstalling deletes ours.
+	if ((!existed || !current.empty()) && !(RegistryHelper::keyExists(childKeyPath) && RegistryHelper::valueExists(childKeyPath, savedValueName)))
+		RegistryHelper::writeValue(childKeyPath, savedValueName, StringHelper::join(current, L";"));
+
+	if (existed && current == wanted)
+		return;
+	RegistryHelper::writeMultiValue(keyPath + L"\\FxProperties", modeValueName, wanted);
+}
+
+// True when the slot's processing-mode list is exactly the one install writes.
+static bool processingModesComplete(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* modeValueName, const wchar_t* savedValueName)
+{
+	vector<wstring> current;
+	if (!readModeList(keyPath, modeValueName, current))
+		return false;
+	const vector<wstring> wanted = wantedProcessingModes(keyPath, childKeyPath, modeValueName, savedValueName);
+	if (current.size() != wanted.size())
+		return false;
+	for (const wstring& mode : wanted)
+		if (!containsMode(current, mode))
+			return false;
+	return true;
+}
+
+static bool isOwnApoGuid(const wstring& guid)
+{
+	return _wcsicmp(guid.c_str(), RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID).c_str()) == 0
+		|| _wcsicmp(guid.c_str(), RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID).c_str()) == 0
+		|| _wcsicmp(guid.c_str(), RegistryHelper::getGuidString(EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID).c_str()) == 0
+		|| _wcsicmp(guid.c_str(), RegistryHelper::getGuidString(EQUALIZERAPO_OFFLOAD_POST_MIX_GUID).c_str()) == 0;
+}
+
+// Puts our APO into an offload slot. The driver's original value (or its
+// absence) is kept in the child key under the slot's name, once.
+static void installOffloadSlot(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* slotValueName, const GUID& apoGuid)
+{
+	if (!RegistryHelper::valueExists(childKeyPath, slotValueName))
+	{
+		wstring original = APOGUID_NOVALUE;
+		if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", slotValueName))
+		{
+			original = RegistryHelper::readValue(keyPath + L"\\FxProperties", slotValueName);
+			if (isOwnApoGuid(original))
+				original = APOGUID_NOVALUE;
+		}
+		RegistryHelper::writeValue(childKeyPath, slotValueName, original);
+	}
+	RegistryHelper::writeValue(keyPath + L"\\FxProperties", slotValueName, RegistryHelper::getGuidString(apoGuid));
+}
+
+static void restoreOffloadSlot(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* slotValueName)
+{
+	wstring original = APOGUID_NOVALUE;
+	if (RegistryHelper::keyExists(childKeyPath) && RegistryHelper::valueExists(childKeyPath, slotValueName))
+		original = RegistryHelper::readValue(childKeyPath, slotValueName);
+	else if (!(RegistryHelper::valueExists(keyPath + L"\\FxProperties", slotValueName)
+		&& isOwnApoGuid(RegistryHelper::readValue(keyPath + L"\\FxProperties", slotValueName))))
+		return; // not ours: leave the driver's value alone
+
+	if (original == APOGUID_NOVALUE || original == APOGUID_NOKEY || original.empty())
+	{
+		if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", slotValueName))
+			RegistryHelper::deleteValue(keyPath + L"\\FxProperties", slotValueName);
+	}
+	else
+		RegistryHelper::writeValue(keyPath + L"\\FxProperties", slotValueName, original);
+}
+
+// The driver's own legacy offload effect in a slot (saved at the first install
+// that used the slot, otherwise the current value), or "" when it has none.
+// Only such a slot gets our offload instance: a driver without one either does
+// not offload or registers its offload effects as composite effects, and an
+// extra legacy offload effect next to those broke a Realtek endpoint.
+static wstring driverOffloadEffect(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* slotValueName)
+{
+	wstring original;
+	if (RegistryHelper::keyExists(childKeyPath) && RegistryHelper::valueExists(childKeyPath, slotValueName))
+		original = RegistryHelper::readValue(childKeyPath, slotValueName);
+	else if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", slotValueName))
+		original = RegistryHelper::readValue(keyPath + L"\\FxProperties", slotValueName);
+	if (original == APOGUID_NOVALUE || original == APOGUID_NOKEY || isOwnApoGuid(original))
+		return L"";
+	return original;
+}
+
+static void restoreProcessingMode(const wstring& keyPath, const wstring& childKeyPath, const wchar_t* modeValueName, const wchar_t* savedValueName)
+{
+	if (!RegistryHelper::keyExists(childKeyPath) || !RegistryHelper::valueExists(childKeyPath, savedValueName))
+		return;
+
+	vector<wstring> modes;
+	try
+	{
+		modes = StringHelper::split(RegistryHelper::readValue(childKeyPath, savedValueName), L';');
+	}
+	catch (RegistryException e)
+	{
+		LogFStatic(L"Could not restore processing modes: %s", e.getMessage().c_str());
+		return;
+	}
+
+	if (modes.empty())
+	{
+		if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", modeValueName))
+			RegistryHelper::deleteValue(keyPath + L"\\FxProperties", modeValueName);
+	}
+	else
+		RegistryHelper::writeMultiValue(keyPath + L"\\FxProperties", modeValueName, modes);
+}
 static const wchar_t* disableEnhancementsValueName = L"{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 static const wchar_t* installVersion = L"2";
 static PROPERTYKEY guidPropertyKey = {{0x1da5d803, 0xd492, 0x4edd, 0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}, 4};
@@ -157,7 +395,11 @@ bool DeviceAPOInfo::checkAPORegistration(bool fix)
 	if (!RegistryHelper::keyExists(apoRegistrationKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID))
 		|| !RegistryHelper::keyExists(apoRegistrationKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID))
 		|| !RegistryHelper::keyExists(clsidKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID))
-		|| !RegistryHelper::keyExists(clsidKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID)))
+		|| !RegistryHelper::keyExists(clsidKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID))
+		|| !RegistryHelper::keyExists(apoRegistrationKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID))
+		|| !RegistryHelper::keyExists(apoRegistrationKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_OFFLOAD_POST_MIX_GUID))
+		|| !RegistryHelper::keyExists(clsidKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID))
+		|| !RegistryHelper::keyExists(clsidKeyPath L"\\" + RegistryHelper::getGuidString(EQUALIZERAPO_OFFLOAD_POST_MIX_GUID)))
 	{
 		result = false;
 
@@ -237,10 +479,13 @@ bool DeviceAPOInfo::load(const wstring& deviceGuid, wstring defaultDeviceGuid)
 		enhancementsDisabled = RegistryHelper::readDWORDValue(keyPath + L"\\FxProperties", disableEnhancementsValueName) != 0;
 
 	installed = false;
+	streamSlotsOutdated = false;
 	currentInstallState.installMode = INSTALL_LFX_GFX;
 	version = L"0";
 	preMixChildGuid = L"";
 	postMixChildGuid = L"";
+	offloadPreMixChildGuid = L"";
+	offloadPostMixChildGuid = L"";
 	currentInstallState.installPreMix = true;
 	currentInstallState.installPostMix = !input;
 	currentInstallState.useOriginalAPOPreMix = true;
@@ -260,7 +505,7 @@ bool DeviceAPOInfo::load(const wstring& deviceGuid, wstring defaultDeviceGuid)
 			if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", allGuidValueNames[i]))
 			{
 				wstring originalApoGuid = RegistryHelper::readValue(keyPath + L"\\FxProperties", allGuidValueNames[i]);
-				if (originalApoGuid == RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID) || originalApoGuid == RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID))
+				if (isOwnApoGuid(originalApoGuid))
 					originalApoGuid = APOGUID_NOVALUE;
 				originalApoGuids[i] = originalApoGuid;
 			}
@@ -337,6 +582,47 @@ bool DeviceAPOInfo::load(const wstring& deviceGuid, wstring defaultDeviceGuid)
 					else if (foundAt[SFX_INDEX] || foundAt[MFX_INDEX])
 						currentInstallState.installMode = INSTALL_SFX_MFX;
 
+					if (currentInstallState.installMode != INSTALL_LFX_GFX)
+					{
+						const wstring childKeyPath = childApoPath L"\\" + deviceGuid;
+						bool complete = true;
+						for (int index : {SFX_INDEX, MFX_INDEX, EFX_INDEX})
+							if (foundAt[index])
+								complete = complete && processingModesComplete(keyPath, childKeyPath, allModeValueNames[index - SFX_INDEX], allSavedModeValueNames[index - SFX_INDEX]);
+						// Each offload slot must hold our offload class exactly when the
+						// driver has its own legacy offload effect there. Test builds of
+						// 3.0.7 also used slots without one (which broke a Realtek
+						// endpoint with composite effects) or put the regular classes there.
+						const bool stageInstalled[] = {foundAt[SFX_INDEX], foundAt[MFX_INDEX] || foundAt[EFX_INDEX]};
+						const wchar_t* const offloadSlots[] = {offloadSfxGuidValueName, offloadMfxGuidValueName};
+						const GUID* const offloadGuids[] = {&EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID, &EQUALIZERAPO_OFFLOAD_POST_MIX_GUID};
+						for (int i = 0; i < 2 && !input; i++)
+						{
+							wstring value;
+							if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", offloadSlots[i]))
+								value = RegistryHelper::readValue(keyPath + L"\\FxProperties", offloadSlots[i]);
+							const bool wanted = stageInstalled[i] && !driverOffloadEffect(keyPath, childKeyPath, offloadSlots[i]).empty();
+							if (wanted)
+								complete = complete && _wcsicmp(value.c_str(), RegistryHelper::getGuidString(*offloadGuids[i]).c_str()) == 0;
+							else
+								complete = complete && !isOwnApoGuid(value);
+						}
+						streamSlotsOutdated = !complete;
+
+						// The offload instances wrap the offload effects the driver
+						// had, saved at install, when the original effects are used.
+						auto savedOffload = [&](const wchar_t* slot) {
+							if (!RegistryHelper::valueExists(childApoPath L"\\" + deviceGuid, slot))
+								return wstring();
+							const wstring original = RegistryHelper::readValue(childApoPath L"\\" + deviceGuid, slot);
+							return isOwnApoGuid(original) ? wstring() : original;
+						};
+						if (currentInstallState.useOriginalAPOPreMix)
+							offloadPreMixChildGuid = savedOffload(offloadSfxGuidValueName);
+						if (currentInstallState.useOriginalAPOPostMix)
+							offloadPostMixChildGuid = savedOffload(offloadMfxGuidValueName);
+					}
+
 					if (RegistryHelper::valueExists(childApoPath L"\\" + deviceGuid, allowSilentBufferValueName))
 						currentInstallState.allowSilentBufferModification = RegistryHelper::readValue(childApoPath L"\\" + deviceGuid, allowSilentBufferValueName) != L"false";
 					if (RegistryHelper::valueExists(childApoPath L"\\" + deviceGuid, disableAutoAdjustValueName))
@@ -400,7 +686,7 @@ bool DeviceAPOInfo::load(const wstring& deviceGuid, wstring defaultDeviceGuid)
 
 bool DeviceAPOInfo::canBeUpgraded() const
 {
-	return installed && version != installVersion;
+	return installed && (version != installVersion || streamSlotsOutdated);
 }
 
 bool DeviceAPOInfo::hasChanges() const
@@ -521,6 +807,11 @@ void DeviceAPOInfo::install()
 			if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", allGuidValueNames[i]))
 			{
 				apoGuidString = RegistryHelper::readValue(keyPath + L"\\FxProperties", allGuidValueNames[i]);
+				// Our own GUID must never be recorded as the original, otherwise
+				// a reinstall would restore it into a second slot and apply the
+				// effect twice.
+				if (isOwnApoGuid(apoGuidString))
+					apoGuidString = APOGUID_NOVALUE;
 				valuenames.push_back(allGuidValueNames[i]);
 			}
 
@@ -575,16 +866,20 @@ void DeviceAPOInfo::install()
 		if (selectedInstallState.installPreMix)
 		{
 			RegistryHelper::writeValue(keyPath + L"\\FxProperties", sfxGuidValueName, RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID));
-			if (!RegistryHelper::valueExists(keyPath + L"\\FxProperties", sfxProcessingModesValueName))
-				RegistryHelper::writeMultiValue(keyPath + L"\\FxProperties", sfxProcessingModesValueName, defaultProcessingModeValue);
+			mergeProcessingMode(keyPath, childApoPath L"\\" + deviceGuid, sfxProcessingModesValueName, savedSfxModesValueName);
 		}
 		if (selectedInstallState.installPostMix && !input)
 		{
 			RegistryHelper::writeValue(keyPath + L"\\FxProperties", mfxGuidValueName, RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID));
-			if (!RegistryHelper::valueExists(keyPath + L"\\FxProperties", mfxProcessingModesValueName))
-				RegistryHelper::writeMultiValue(keyPath + L"\\FxProperties", mfxProcessingModesValueName, defaultProcessingModeValue);
+			mergeProcessingMode(keyPath, childApoPath L"\\" + deviceGuid, mfxProcessingModesValueName, savedMfxModesValueName);
 		}
-		// don't change efx
+		// Only a foreign EFX stays; our own leftover slot would double-apply.
+		if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", efxGuidValueName))
+		{
+			wstring efx = RegistryHelper::readValue(keyPath + L"\\FxProperties", efxGuidValueName);
+			if (isOwnApoGuid(efx))
+				RegistryHelper::deleteValue(keyPath + L"\\FxProperties", efxGuidValueName);
+		}
 	}
 	else if (selectedInstallState.installMode == INSTALL_SFX_EFX)
 	{
@@ -595,16 +890,62 @@ void DeviceAPOInfo::install()
 		if (selectedInstallState.installPreMix)
 		{
 			RegistryHelper::writeValue(keyPath + L"\\FxProperties", sfxGuidValueName, RegistryHelper::getGuidString(EQUALIZERAPO_PRE_MIX_GUID));
-			if (!RegistryHelper::valueExists(keyPath + L"\\FxProperties", sfxProcessingModesValueName))
-				RegistryHelper::writeMultiValue(keyPath + L"\\FxProperties", sfxProcessingModesValueName, defaultProcessingModeValue);
+			mergeProcessingMode(keyPath, childApoPath L"\\" + deviceGuid, sfxProcessingModesValueName, savedSfxModesValueName);
 		}
-		// don't change mfx
+		// Only a foreign MFX stays; our own leftover slot would double-apply.
+		if (RegistryHelper::valueExists(keyPath + L"\\FxProperties", mfxGuidValueName))
+		{
+			wstring mfx = RegistryHelper::readValue(keyPath + L"\\FxProperties", mfxGuidValueName);
+			if (isOwnApoGuid(mfx))
+				RegistryHelper::deleteValue(keyPath + L"\\FxProperties", mfxGuidValueName);
+		}
 		if (selectedInstallState.installPostMix && !input)
 		{
 			RegistryHelper::writeValue(keyPath + L"\\FxProperties", efxGuidValueName, RegistryHelper::getGuidString(EQUALIZERAPO_POST_MIX_GUID));
-			if (!RegistryHelper::valueExists(keyPath + L"\\FxProperties", efxProcessingModesValueName))
-				RegistryHelper::writeMultiValue(keyPath + L"\\FxProperties", efxProcessingModesValueName, defaultProcessingModeValue);
+			mergeProcessingMode(keyPath, childApoPath L"\\" + deviceGuid, efxProcessingModesValueName, savedEfxModesValueName);
 		}
+	}
+
+	wstring childKeyPath = childApoPath L"\\" + deviceGuid;
+	// A mode list we merged into earlier goes back to the driver's own once
+	// Equalizer APO no longer sits in that slot (for example after switching
+	// from SFX/MFX to SFX/EFX or to LFX/GFX).
+	const wchar_t* const streamSlots[] = {sfxGuidValueName, mfxGuidValueName, efxGuidValueName};
+	for (int i = 0; i < 3; i++)
+	{
+		const bool ours = RegistryHelper::valueExists(keyPath + L"\\FxProperties", streamSlots[i])
+			&& isOwnApoGuid(RegistryHelper::readValue(keyPath + L"\\FxProperties", streamSlots[i]));
+		if (!ours)
+			restoreProcessingMode(keyPath, childKeyPath, allModeValueNames[i], allSavedModeValueNames[i]);
+	}
+	if (selectedInstallState.installMode == INSTALL_LFX_GFX || input)
+	{
+		restoreOffloadSlot(keyPath, childKeyPath, offloadSfxGuidValueName);
+		restoreOffloadSlot(keyPath, childKeyPath, offloadMfxGuidValueName);
+		restoreProcessingMode(keyPath, childKeyPath, offloadSfxProcessingModesValueName, savedOffloadSfxModesValueName);
+		restoreProcessingMode(keyPath, childKeyPath, offloadMfxProcessingModesValueName, savedOffloadMfxModesValueName);
+	}
+	else
+	{
+		// Offloaded streams skip SFX/MFX/EFX: they get the same two stages from
+		// the offload slots (stream effect = pre-mix, mode effect = post-mix,
+		// since an offloaded stream is mixed in hardware after its mode effect).
+		// Only slots where the driver has its own legacy offload effect are used;
+		// anything an earlier version put elsewhere is taken back out.
+		auto offloadSlot = [&](bool stageInstalled, const wchar_t* slot, const wchar_t* modes, const wchar_t* savedModes, const GUID& apoGuid) {
+			if (stageInstalled && !driverOffloadEffect(keyPath, childKeyPath, slot).empty())
+			{
+				installOffloadSlot(keyPath, childKeyPath, slot, apoGuid);
+				mergeProcessingMode(keyPath, childKeyPath, modes, savedModes);
+			}
+			else
+			{
+				restoreOffloadSlot(keyPath, childKeyPath, slot);
+				restoreProcessingMode(keyPath, childKeyPath, modes, savedModes);
+			}
+		};
+		offloadSlot(selectedInstallState.installPreMix, offloadSfxGuidValueName, offloadSfxProcessingModesValueName, savedOffloadSfxModesValueName, EQUALIZERAPO_OFFLOAD_PRE_MIX_GUID);
+		offloadSlot(selectedInstallState.installPostMix, offloadMfxGuidValueName, offloadMfxProcessingModesValueName, savedOffloadMfxModesValueName, EQUALIZERAPO_OFFLOAD_POST_MIX_GUID);
 	}
 
 	// force-enable enhancements
@@ -638,6 +979,17 @@ void DeviceAPOInfo::uninstall()
 				RegistryHelper::writeValue(keyPath + L"\\FxProperties", allGuidValueNames[i], originalApoGuids[i]);
 			}
 		}
+
+		// Put the driver's own processing-mode lists back before the child key
+		// that remembers them is removed.
+		wstring childKeyPath = childApoPath L"\\" + deviceGuid;
+		restoreProcessingMode(keyPath, childKeyPath, sfxProcessingModesValueName, savedSfxModesValueName);
+		restoreProcessingMode(keyPath, childKeyPath, mfxProcessingModesValueName, savedMfxModesValueName);
+		restoreProcessingMode(keyPath, childKeyPath, efxProcessingModesValueName, savedEfxModesValueName);
+		restoreProcessingMode(keyPath, childKeyPath, offloadSfxProcessingModesValueName, savedOffloadSfxModesValueName);
+		restoreProcessingMode(keyPath, childKeyPath, offloadMfxProcessingModesValueName, savedOffloadMfxModesValueName);
+		restoreOffloadSlot(keyPath, childKeyPath, offloadSfxGuidValueName);
+		restoreOffloadSlot(keyPath, childKeyPath, offloadMfxGuidValueName);
 	}
 
 	if (RegistryHelper::keyExists(childApoPath) && RegistryHelper::valueExists(childApoPath, deviceGuid))
@@ -740,6 +1092,16 @@ wstring DeviceAPOInfo::getPreMixChildGuid()
 wstring DeviceAPOInfo::getPostMixChildGuid()
 {
 	return postMixChildGuid;
+}
+
+wstring DeviceAPOInfo::getOffloadPreMixChildGuid()
+{
+	return offloadPreMixChildGuid;
+}
+
+wstring DeviceAPOInfo::getOffloadPostMixChildGuid()
+{
+	return offloadPostMixChildGuid;
 }
 
 void DeviceAPOInfo::testAPOInstallation()

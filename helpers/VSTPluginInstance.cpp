@@ -1150,6 +1150,16 @@ std::wstring VSTPluginInstance::getCurrentParameterText(std::uint32_t id) const
     return StringHelper::toWString(text,CP_UTF8);
 }
 
+SpeakerArrangement VSTPluginInstance::mainOutputArrangement() const
+{
+	std::lock_guard<recursive_mutex> mirrorLock(mirrorMutex);
+	SpeakerArrangement arrangement = 0;
+	if (!library->isVST3() || !vst3Processor || vst3OutputMainIndex < 0
+		|| vst3Processor->getBusArrangement(kOutput, vst3OutputMainIndex, arrangement) != kResultOk)
+		return 0;
+	return arrangement;
+}
+
 bool VSTPluginInstance::getVST3BusArrangements(vector<SpeakerArrangement>& inputs,
 	vector<SpeakerArrangement>& outputs) const
 {
@@ -1183,6 +1193,7 @@ bool VSTPluginInstance::setVST3BusArrangements(const vector<SpeakerArrangement>&
 		requestedInputs.empty() ? nullptr : requestedInputs.data(), int32(requestedInputs.size()),
 		requestedOutputs.empty() ? nullptr : requestedOutputs.data(), int32(requestedOutputs.size()));
 	if (result != kResultOk) return false;
+	activateVST3MainBuses();
 	vector<SpeakerArrangement> actualInputs, actualOutputs;
 	if (!getVST3BusArrangements(actualInputs, actualOutputs)
 		|| actualInputs != inputs || actualOutputs != outputs) return false;
@@ -1805,11 +1816,7 @@ void VSTPluginInstance::configureVST3Buses(int requestedChannelCount)
             info[i]={}; vst3Component->getBusInfo(kAudio,direction,i,info[i]);
             vst3Processor->getBusArrangement(direction,i,arrangements[i]);
             if(mainIndex<0 && info[i].busType==kMain)mainIndex=i;
-            // All buses remain discoverable; auxiliary routing is not invented.
-            vst3Component->activateBus(kAudio,direction,i,i==mainIndex);
         }
-        for(int32 i=0;i<vst3Component->getBusCount(kEvent,direction);++i)
-            vst3Component->activateBus(kEvent,direction,i,false);
     };
     collect(kInput,inputs,vst3InputBusInfo,vst3InputMainIndex); collect(kOutput,outputs,vst3OutputBusInfo,vst3OutputMainIndex);
     const auto originalInputs=inputs,originalOutputs=outputs;
@@ -1840,12 +1847,30 @@ void VSTPluginInstance::configureVST3Buses(int requestedChannelCount)
         processingSetupValid=negotiate(true,true)||negotiate(false,true)
             ||negotiate(true,false)||negotiate(false,false);
     }
+    activateVST3MainBuses();
     BusInfo info{};
     vst3InputChannelCount=0; vst3OutputChannelCount=0;
     if(vst3InputMainIndex>=0 && vst3Component->getBusInfo(kAudio,kInput,vst3InputMainIndex,info)==kResultOk) vst3InputChannelCount=info.channelCount;
     if(vst3OutputMainIndex>=0 && vst3Component->getBusInfo(kAudio,kOutput,vst3OutputMainIndex,info)==kResultOk) vst3OutputChannelCount=info.channelCount;
     vst3InputBuffers.resize(inputs.size()); vst3OutputBuffers.resize(outputs.size());
 	vst3NegotiatedChannelCount = requestedChannelCount;
+}
+
+// Bus activation comes after setBusArrangements, as in the VST3 call order.
+// JUCE plug-ins rebuild their host-activation state on every arrangement
+// change, so a bus activated earlier reads as inactive again: process()
+// then returns kResultOk without touching the output buffers (silence).
+// Only the main buses are activated; auxiliary routing is not invented.
+void VSTPluginInstance::activateVST3MainBuses()
+{
+    if(!vst3Component)return;
+    for(BusDirection direction:{BusDirection(kInput),BusDirection(kOutput)}) {
+        const int32 mainIndex=direction==kInput ? vst3InputMainIndex : vst3OutputMainIndex;
+        for(int32 i=0;i<vst3Component->getBusCount(kAudio,direction);++i)
+            vst3Component->activateBus(kAudio,direction,i,i==mainIndex);
+        for(int32 i=0;i<vst3Component->getBusCount(kEvent,direction);++i)
+            vst3Component->activateBus(kEvent,direction,i,false);
+    }
 }
 
 SpeakerArrangement VSTPluginInstance::speakerArrangementForChannelCount(int count) const

@@ -40,6 +40,19 @@ int wmain(int argc,wchar_t** argv) {
         check(!original->readNativeSnapshot(checkpoint,checkpointPath),"malformed checkpoint path rejected");
         previousView->snapshotPath[1023]=0;
         check(original->readNativeSnapshot(checkpoint,checkpointPath) && checkpoint==2,"repaired checkpoint can be retried");
+        {
+            // A stream without the controls follows the owner's published state.
+            std::uint64_t followedGeneration=0,followedSequence=0;std::wstring followedPath;
+            check(readPublishedNativeState(session,sid,12345,followedGeneration,followedSequence,followedPath)
+                && followedGeneration==original->getGeneration() && followedSequence==2 && followedPath==L"owned-checkpoint.opvs","non-owner reads published panel state");
+            check(!readPublishedNativeState(session,sid,12345,followedGeneration,followedSequence,followedPath),"unchanged published state not reread");
+            check(!readPublishedNativeState(session,sid,54321,followedGeneration,followedSequence,followedPath),"other plug-in identity rejected");
+            previousView->snapshotError.store(ERROR_WRITE_FAULT);previousView->snapshotSequence.store(3);
+            check(!readPublishedNativeState(session,sid,12345,followedGeneration,followedSequence,followedPath) && followedSequence==2,"failed checkpoint not followed");
+            previousView->snapshotError.store(0);
+            check(readPublishedNativeState(session,sid,12345,followedGeneration,followedSequence,followedPath) && followedSequence==3,"newer published state followed");
+            checkpoint=0;check(original->readNativeSnapshot(checkpoint,checkpointPath) && checkpoint==3,"owner recovery unaffected");
+        }
         previousView->status.store(2);previousView->desiredVisibility.store(1);previousView->x.store(123);previousView->y.store(234);
         auto replacement=std::make_unique<ControlEndpointOwner>();check(replacement->create(session,sid,12345,48000,2,false),"stage replacement endpoint");
         check(replacement->getGeneration()!=original->getGeneration(),"new generation");
