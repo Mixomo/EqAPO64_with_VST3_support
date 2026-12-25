@@ -70,7 +70,7 @@ For normal users, install from the [GitHub Releases page](../../releases):
 
 ### Option B - Install From SourceForge
 
-[![Download EqAPO64_with_VST3_support](https://a.fsdn.com/con/app/sf-download-button)](https://sourceforge.net/projects/eqapo64-with-vst3-support/files/3.0.6/EqualizerAPO-x64-1.4.2-with-VST3-support-V3.0.7.exe/download)
+[![Download EqAPO64_with_VST3_support](https://a.fsdn.com/con/app/sf-download-button)](https://sourceforge.net/projects/eqapo64-with-vst3-support/files/3.0.8/EqualizerAPO-x64-1.4.2-with-VST3-support-V3.0.8.exe/download)
 
 ## Current VST3 Status
 
@@ -187,7 +187,7 @@ The script performs the complete packaging flow:
 - Builds Qt-based applications such as Configuration Editor and Device Selector.
 - Deploys the required Qt runtime files with `windeployqt`.
 - Stages runtime files under `Setup/lib64`.
-- Creates `EqualizerAPO-x64-1.4.2-with-VST3-support-V3.0.7.exe` under `output/installer/`.
+- Creates `EqualizerAPO-x64-1.4.2-with-VST3-support-V3.0.8.exe` under `output/installer/`.
 
 Build logs are saved under `output/build/`.
 
@@ -233,6 +233,14 @@ Audio and requires elevation. It does not run from the normal smoke launcher.
 
 See [SmokeTests/README.md](SmokeTests/README.md) for each test's purpose,
 expected result and the optional diagnostic tools.
+
+## Changelog | 3.0.8 (25/12/2026)
+
+- The analysis panel has a new export bar on its right side, which saves the response shown for the selected channel:
+  - **GraphicEQ**: a text file with a `GraphicEQ:` line of 256 points from 10 Hz to 22 kHz.
+  - **FIR**: a mono 32-bit float WAV with the impulse response, for the **Convolution** filter. It is written at the sample rate of the analyzed device and does not include the latency of the chain.
+- Fixed the column headings of the parametric equalizer (On, Type, Frequency, Gain, Q), which did not line up with their columns.
+- Fixed silence with VST2 plug-ins that report 64-bit processing but never write their output (seen with OrilRiver). They are now detected when they start and processed in 32-bit.
 
 ## Changelog | 3.0.7 (08/12/2026)
 

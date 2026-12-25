@@ -2,6 +2,7 @@
 
 #include <QList>
 #include <QMouseEvent>
+#include <QScrollArea>
 #include <QSlider>
 #include <functional>
 #include "Editor/IFilterGUIFactory.h"
@@ -13,7 +14,6 @@ class QDoubleSpinBox;
 class QGridLayout;
 class QLabel;
 class QPushButton;
-class QScrollArea;
 class QVBoxLayout;
 class QWidget;
 
@@ -25,6 +25,21 @@ public:
 
 protected:
 	void mousePressEvent(QMouseEvent* event) override;
+};
+
+class ParametricEQScrollArea : public QScrollArea
+{
+public:
+	explicit ParametricEQScrollArea(QWidget* parent = nullptr);
+	void setHeader(QWidget* header);
+
+protected:
+	void resizeEvent(QResizeEvent* event) override;
+	bool eventFilter(QObject* object, QEvent* event) override;
+
+private:
+	void placeHeader();
+	QWidget* header = nullptr;
 };
 
 class ParametricEQFilterGUI : public IFilterGUI
@@ -68,7 +83,7 @@ private:
 	static double valueFromSlider(int value, double min, double max, bool logarithmic);
 
 	QVBoxLayout* rowsLayout = nullptr;
-	QScrollArea* scrollArea = nullptr;
+	ParametricEQScrollArea* scrollArea = nullptr;
 	QList<Row*> rows;
 	std::vector<ParametricEQFilter::Band> defaultBands;
 };

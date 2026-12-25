@@ -18,6 +18,11 @@
 */
 
 #include <sstream>
+#include <algorithm>
+#include <cmath>
+#include <fftw3.h>
+#include <QSaveFile>
+#include <QToolBar>
 #include <QDrag>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -37,10 +42,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#define ENABLE_SNDFILE_WINDOWS_PROTOTYPES 1
+#include <sndfile.h>
 
 #include "helpers/StringHelper.h"
 #include "helpers/LogHelper.h"
 #include "helpers/ChannelHelper.h"
+#include "helpers/FFTPlannerLock.h"
+#include "helpers/GainIterator.h"
 #include "Editor/helpers/GUIChannelHelper.h"
 #include "Editor/helpers/GUIHelper.h"
 #include "version.h"
@@ -162,6 +171,7 @@ MainWindow::MainWindow(QDir configDir, QWidget* parent)
 
 	analysisPlotScene = new AnalysisPlotScene(ui->graphicsView);
 	ui->graphicsView->setScene(analysisPlotScene);
+	createAnalysisExportBar();
 
 	analysisThread = new AnalysisThread;
 	analysisThread->start();
@@ -789,6 +799,7 @@ void MainWindow::updateAnalysisPanel()
 	int latency = analysisThread->getLatency();
     if(analysisThread->getAnalysisStatus()) {
         analysisPlotScene->setFreqData(nullptr,0,sampleRate);
+        shownSpectrum.clear();
         ui->peakGainValueLabel->setText(tr("Unavailable"));
         ui->latencyValueLabel->setText(tr("Unavailable"));
         ui->cpuUsageValueLabel->setText(tr("Unavailable"));
@@ -801,6 +812,14 @@ void MainWindow::updateAnalysisPanel()
 	analysisPlotScene->setFreqData(analysisThread->getFreqData(), analysisThread->getFreqDataLength(), sampleRate);
 
 	double peakGain = analysisThread->getPeakGain();
+	shownSpectrum.clear();
+	shownSampleRate = sampleRate;
+	if (std::isfinite(peakGain))
+	{
+		const fftw_complex* bins = analysisThread->getFreqData();
+		for (int i = 0; i <= analysisThread->getFreqDataLength() / 2; i++)
+			shownSpectrum.emplace_back(bins[i][0], bins[i][1]);
+	}
 	ui->peakGainValueLabel->setText(tr("%0 dB (estimate)").arg(peakGain, 0, 'f', 1));
     ui->peakGainValueLabel->setToolTip(tr("Peak of the impulse-response estimate. Dynamic and nonlinear plugins may respond differently to live audio."));
 	ui->peakGainValueLabel->setForegroundRole(peakGain > 0 ? QPalette::Dark : QPalette::WindowText);
@@ -1251,4 +1270,115 @@ template<class T> QList<T> MainWindow::toQList(const std::vector<T>& vector)
 		list.append(t);
 
 	return list;
+}
+
+void MainWindow::createAnalysisExportBar()
+{
+	QToolBar* bar = new QToolBar(ui->dockWidgetContents);
+	bar->setOrientation(Qt::Vertical);
+	bar->setToolButtonStyle(Qt::ToolButtonTextOnly);
+
+	QAction* graphicEQ = bar->addAction(tr("GraphicEQ"), this, SLOT(exportAnalysisGraphicEQ()));
+	graphicEQ->setToolTip(tr("Export the curve shown (selected channel) as a GraphicEQ filter"));
+	QAction* fir = bar->addAction(tr("FIR"), this, SLOT(exportAnalysisImpulseResponse()));
+	fir->setToolTip(tr("Export the response shown (selected channel) as an impulse response WAV for the Convolution filter"));
+
+	ui->gridLayout_2->addWidget(bar, 0, ui->gridLayout_2->columnCount(), ui->gridLayout_2->rowCount(), 1);
+}
+
+void MainWindow::exportAnalysisGraphicEQ()
+{
+	// Copied first: a new analysis may arrive while the dialog is open.
+	const vector<FilterNode> nodes = analysisPlotScene->getNodes();
+	const unsigned sampleRate = shownSampleRate;
+	if (shownSpectrum.empty() || nodes.empty() || sampleRate == 0)
+	{
+		QMessageBox::information(this, tr("Export curve"), tr("There is no analysis result to export yet."));
+		return;
+	}
+
+	// Logarithmically spaced points, enough to keep narrow features.
+	const int pointCount = 256;
+	const double first = 10.0;
+	const double last = (std::min)(22000.0, sampleRate * 0.495);
+	GainIterator gains(nodes);
+	QStringList points;
+	for (int i = 0; i < pointCount; i++)
+	{
+		const double freq = first * pow(last / first, double(i) / (pointCount - 1));
+		double gain = gains.gainAt(freq);
+		if (!std::isfinite(gain))
+			gain = -120.0;
+		gain = (std::max)(-120.0, gain);
+		points << QString("%1 %2").arg(freq, 0, 'f', freq < 100.0 ? 1 : 0).arg(gain, 0, 'f', 2);
+	}
+
+	const QString path = QFileDialog::getSaveFileName(this, tr("Export curve as GraphicEQ"), "GraphicEQ.txt", tr("Text files (*.txt);;All files (*.*)"));
+	if (path.isEmpty())
+		return;
+	QSaveFile file(path);
+	const QByteArray text = ("GraphicEQ: " + points.join("; ") + "\n").toUtf8();
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Text) || file.write(text) != text.size() || !file.commit())
+		QMessageBox::warning(this, tr("Export curve"), tr("Could not write %0").arg(QDir::toNativeSeparators(path)));
+}
+
+void MainWindow::exportAnalysisImpulseResponse()
+{
+	const vector<complex<double>> spectrum = shownSpectrum;
+	const unsigned sampleRate = shownSampleRate;
+	if (spectrum.size() < 2 || sampleRate == 0)
+	{
+		QMessageBox::information(this, tr("Export curve"), tr("There is no analysis result to export yet."));
+		return;
+	}
+
+	const QString path = QFileDialog::getSaveFileName(this, tr("Export response as impulse response"),
+		QString("ImpulseResponse_%0Hz.wav").arg(sampleRate), tr("WAV files (*.wav)"));
+	if (path.isEmpty())
+		return;
+
+	// The inverse transform of the shown spectrum is the measured impulse
+	// response, without the latency the analysis already removed.
+	const int length = int(spectrum.size() - 1) * 2;
+	fftw_complex* bins = fftw_alloc_complex(spectrum.size());
+	double* samples = fftw_alloc_real(length);
+	fftw_plan plan;
+	{
+		lock_guard<mutex> plannerLock(fftwPlannerMutex);
+		plan = fftw_plan_dft_c2r_1d(length, bins, samples, FFTW_ESTIMATE);
+	}
+	for (size_t i = 0; i < spectrum.size(); i++)
+	{
+		bins[i][0] = spectrum[i].real();
+		bins[i][1] = spectrum[i].imag();
+	}
+	fftw_execute(plan);
+	vector<float> response(length);
+	for (int i = 0; i < length; i++)
+		response[i] = float(samples[i] / length);
+	{
+		lock_guard<mutex> plannerLock(fftwPlannerMutex);
+		fftw_destroy_plan(plan);
+	}
+	fftw_free(samples);
+	fftw_free(bins);
+
+	// Drop the inaudible end of the tail so convolving costs less.
+	float peak = 0;
+	for (float sample : response)
+		peak = (std::max)(peak, std::abs(sample));
+	size_t used = response.size();
+	while (used > 1 && std::abs(response[used - 1]) <= peak * 1e-6f)
+		used--;
+
+	SF_INFO info = {};
+	info.samplerate = int(sampleRate);
+	info.channels = 1;
+	info.format = SF_FORMAT_WAV | SF_FORMAT_FLOAT;
+	SNDFILE* wav = sf_wchar_open(QDir::toNativeSeparators(path).toStdWString().c_str(), SFM_WRITE, &info);
+	bool written = wav != NULL && sf_writef_float(wav, response.data(), sf_count_t(used)) == sf_count_t(used);
+	if (wav != NULL)
+		written = sf_close(wav) == 0 && written;
+	if (!written)
+		QMessageBox::warning(this, tr("Export curve"), tr("Could not write %0").arg(QDir::toNativeSeparators(path)));
 }

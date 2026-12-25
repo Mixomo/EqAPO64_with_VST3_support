@@ -955,6 +955,7 @@ void VSTPluginInstance::prepareForProcessing(float sampleRate, int blockSize, bo
 		return;
 
 	this->sampleRate = sampleRate;
+    preparedBlockSize=blockSize;
     vstTime.sampleRate=sampleRate; vstTime.samplePos=0; vstTime.flags=0;
 	effect->control(effect, VST_EFFECT_OPCODE_SET_SAMPLE_RATE, 0, 0, NULL, sampleRate);
 	effect->control(effect, VST_EFFECT_OPCODE_SET_BLOCK_SIZE, 0, blockSize, NULL, 0.0f);
@@ -1321,6 +1322,21 @@ void VSTPluginInstance::startProcessing()
 	effect->control(effect, VST_EFFECT_OPCODE_SUSPEND, 0, 1, NULL, 0.0f);
     vstTime.flags|=(1<<1); // VST2 transportPlaying: this instance now renders the running stream.
 	effect->control(effect, VST_EFFECT_OPCODE_PROCESS_BEGIN, 0, 0, NULL, 0.0f);
+
+    // Some VST2 plug-ins (OrilRiver) advertise 64-bit processing but never
+    // write their outputs, which is heard as silence. Render one silent block
+    // over a marker and use 32-bit processing when the marker survives.
+    if(canDoubleReplacing() && numInputs()>=0 && numOutputs()>0 && preparedBlockSize>0) {
+        constexpr double marker=0.123;
+        std::vector<double> silence(preparedBlockSize,0.0);
+        std::vector<std::vector<double>> output(numOutputs(),std::vector<double>(preparedBlockSize,marker));
+        std::vector<double*> in(numInputs(),silence.data()), out;
+        for(auto& channel:output) out.push_back(channel.data());
+        processDoubleReplacing(in.data(),out.data(),preparedBlockSize);
+        const bool untouched=std::all_of(output.begin(),output.end(),[&](const std::vector<double>& channel){
+            return std::all_of(channel.begin(),channel.end(),[&](double v){return v==marker;});});
+        if(untouched) preferDoubleProcessing=false;
+    }
 }
 
 void VSTPluginInstance::processReplacing(float** inputArray, float** outputArray, int frameCount)

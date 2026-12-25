@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include <complex>
+#include <vector>
 #include <string>
 #include <vector>
 #include <QMainWindow>
@@ -84,6 +86,8 @@ private slots:
 	void on_analysisChannelComboBox_activated(int index);
 	void on_resolutionSpinBox_valueChanged(int value);
 	void updateAnalysisPanel();
+	void exportAnalysisGraphicEQ();
+	void exportAnalysisImpulseResponse();
 
 	void on_mainToolBar_visibilityChanged(bool visible);
 	void on_analysisDockWidget_visibilityChanged(bool visible);
@@ -100,6 +104,11 @@ private:
 	// replaced by one refresh when it is shown again.
 	bool isAnalysisOnScreen() const;
 	bool analysisSkipped = false;
+	void createAnalysisExportBar();
+	// The spectrum behind the curve on screen (frequency bins 0 to half the
+	// resolution), kept for export. Empty while no result is shown.
+	std::vector<std::complex<double>> shownSpectrum;
+	unsigned shownSampleRate = 0;
 	FilterTable* addTab(QString title, QString tooltip, QString configPath, QList<QString> lines);
 	void getDeviceAndChannelMask(std::shared_ptr<AbstractAPOInfo>* selectedDevice, int* channelMask);
 	bool askForClose(int tabIndex);

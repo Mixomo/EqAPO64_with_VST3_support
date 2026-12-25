@@ -32,6 +32,56 @@ static QString typeName(BiQuad::Type type)
 	return "PK";
 }
 
+// Column widths shared by the header and every filter row. The columns are:
+// number, on, type, frequency slider and value, gain slider and value,
+// Q slider and value, remove.
+static const int indexWidth = 34;
+static const int enabledWidth = 28;
+static const int typeWidth = 80;
+static const int valueWidth = 104;
+static const int removeWidth = 32;
+static const int sliderMinWidth = 64;
+static const int columnSpacing = 10;
+static const int rowsRightMargin = 14;
+
+ParametricEQScrollArea::ParametricEQScrollArea(QWidget* parent)
+	: QScrollArea(parent)
+{
+}
+
+// The header sits above the viewport and follows the content's width and
+// horizontal position, so its columns line up with the rows while the rows
+// scroll vertically.
+void ParametricEQScrollArea::setHeader(QWidget* newHeader)
+{
+	header = newHeader;
+	header->setParent(this);
+	setViewportMargins(0, header->sizeHint().height(), 0, 0);
+	widget()->installEventFilter(this);
+	placeHeader();
+}
+
+void ParametricEQScrollArea::placeHeader()
+{
+	if (header != nullptr && widget() != nullptr)
+		header->setGeometry(viewport()->x() + widget()->x(), viewport()->y() - header->sizeHint().height(),
+			widget()->width(), header->sizeHint().height());
+}
+
+void ParametricEQScrollArea::resizeEvent(QResizeEvent* event)
+{
+	QScrollArea::resizeEvent(event);
+	placeHeader();
+}
+
+bool ParametricEQScrollArea::eventFilter(QObject* object, QEvent* event)
+{
+	const bool result = QScrollArea::eventFilter(object, event);
+	if (object == widget() && (event->type() == QEvent::Move || event->type() == QEvent::Resize))
+		placeHeader();
+	return result;
+}
+
 static void styleSlider(QSlider* slider)
 {
 	slider->setStyleSheet(
@@ -71,24 +121,13 @@ ParametricEQFilterGUI::ParametricEQFilterGUI(const std::vector<ParametricEQFilte
 	root->setVerticalSpacing(8);
 	setMinimumWidth(0);
 
-	QWidget* header = new QWidget(this);
-	QGridLayout* headerLayout = new QGridLayout(header);
-	headerLayout->setContentsMargins(0, 0, 0, 0);
-	headerLayout->setHorizontalSpacing(10);
-	headerLayout->addWidget(new QLabel(tr("On"), header), 0, 0);
-	headerLayout->addWidget(new QLabel(tr("Type"), header), 0, 1);
-	headerLayout->addWidget(new QLabel(tr("Frequency"), header), 0, 2);
-	headerLayout->addWidget(new QLabel(tr("Gain"), header), 0, 3);
-	headerLayout->addWidget(new QLabel(tr("Q"), header), 0, 4);
-	root->addWidget(header, 0, 0, 1, 5);
-
 	QWidget* rowsWidget = new QWidget(this);
 	rowsLayout = new QVBoxLayout(rowsWidget);
-	rowsLayout->setContentsMargins(0, 0, 14, 0);
+	rowsLayout->setContentsMargins(0, 0, rowsRightMargin, 0);
 	rowsLayout->setSpacing(4);
 	rowsLayout->addStretch(1);
 
-	scrollArea = new QScrollArea(this);
+	scrollArea = new ParametricEQScrollArea(this);
 	scrollArea->setWidget(rowsWidget);
 	scrollArea->setWidgetResizable(true);
 	scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -99,6 +138,26 @@ ParametricEQFilterGUI::ParametricEQFilterGUI(const std::vector<ParametricEQFilte
 	scrollArea->setFrameShape(QFrame::StyledPanel);
 	scrollArea->setLineWidth(2);
 	root->addWidget(scrollArea, 1, 0, 1, 5);
+
+	QWidget* header = new QWidget;
+	QGridLayout* headerLayout = new QGridLayout(header);
+	headerLayout->setContentsMargins(0, 2, rowsRightMargin, 2);
+	headerLayout->setHorizontalSpacing(columnSpacing);
+	const int widths[] = {indexWidth, enabledWidth, typeWidth, sliderMinWidth, valueWidth,
+		sliderMinWidth, valueWidth, sliderMinWidth, valueWidth, removeWidth};
+	for (int column = 0; column < 10; column++)
+		headerLayout->setColumnMinimumWidth(column, widths[column]);
+	for (int column : {3, 5, 7})
+		headerLayout->setColumnStretch(column, 1);
+	auto addHeading = [header, headerLayout](const QString& text, int column, int span) {
+		headerLayout->addWidget(new QLabel(text, header), 0, column, 1, span, Qt::AlignHCenter | Qt::AlignVCenter);
+	};
+	addHeading(tr("On"), 1, 1);
+	addHeading(tr("Type"), 2, 1);
+	addHeading(tr("Frequency"), 3, 2);
+	addHeading(tr("Gain"), 5, 2);
+	addHeading(tr("Q"), 7, 2);
+	scrollArea->setHeader(header);
 
 	QPushButton* addButton = new QPushButton(tr("Add filter"), this);
 	QPushButton* sortButton = new QPushButton(tr("Sort"), this);
@@ -202,10 +261,10 @@ void ParametricEQFilterGUI::addBand(const ParametricEQFilter::Band& band)
 	row->widget = new QWidget(this);
 	QGridLayout* grid = new QGridLayout(row->widget);
 	grid->setContentsMargins(0, 2, 0, 2);
-	grid->setHorizontalSpacing(10);
+	grid->setHorizontalSpacing(columnSpacing);
 
 	row->index = new QLabel(row->widget);
-	row->index->setMinimumWidth(34);
+	row->index->setFixedWidth(indexWidth);
 	row->index->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
 	row->enabled = new QCheckBox(row->widget);
 	row->enabled->setChecked(band.enabled);
@@ -238,11 +297,15 @@ void ParametricEQFilterGUI::addBand(const ParametricEQFilter::Band& band)
 	row->q->setProperty("defaultValue", 1.0);
 
 	row->remove = new QPushButton(tr("-"), row->widget);
-	row->remove->setFixedWidth(32);
-	row->type->setMinimumWidth(72);
-	row->freqSlider->setMinimumWidth(64);
-	row->gainSlider->setMinimumWidth(64);
-	row->qSlider->setMinimumWidth(64);
+	row->remove->setFixedWidth(removeWidth);
+	row->enabled->setFixedWidth(enabledWidth);
+	row->type->setFixedWidth(typeWidth);
+	row->freq->setFixedWidth(valueWidth);
+	row->gain->setFixedWidth(valueWidth);
+	row->q->setFixedWidth(valueWidth);
+	row->freqSlider->setMinimumWidth(sliderMinWidth);
+	row->gainSlider->setMinimumWidth(sliderMinWidth);
+	row->qSlider->setMinimumWidth(sliderMinWidth);
 	styleSlider(row->freqSlider);
 	styleSlider(row->gainSlider);
 	styleSlider(row->qSlider);
